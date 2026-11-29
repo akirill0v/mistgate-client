@@ -388,6 +388,9 @@ func (s *Server) handle(ctx context.Context, request Request, trusted bool) (any
 			return nil, nil, &RPCError{Code: "service_error", Message: "settings store is unavailable"}
 		}
 		configured, err := s.Settings.Set(patch)
+		if errors.Is(err, settings.ErrKillSwitchUnsupported) {
+			return nil, nil, &RPCError{Code: "kill_switch_unsupported", Message: err.Error()}
+		}
 		if errors.Is(err, settings.ErrBadParams) {
 			return nil, nil, badParams()
 		}

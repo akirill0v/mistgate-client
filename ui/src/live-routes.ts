@@ -325,7 +325,8 @@ export function liveRoutes(Base: typeof DCLogic): typeof DCLogic {
     renderVals() {
       const v = super.renderVals();
       const r = this.routes;
-      if (this.state?.ksOff) Object.assign(v, { ksSub: words().off, ksTone: 'neu' });
+      if (isMacOS()) Object.assign(v, { ksSub: words().ksUnavailable[0], ksTone: 'neu' });
+      else if (this.state?.ksOff) Object.assign(v, { ksSub: words().off, ksTone: 'neu' });
       // the server in use instead of the design's sample (off, the design words it itself)
       if (this.server) Object.assign(v, { srvName: flagOf(this.server).text, srvSub: PROTO[this.proto]?.[2] ?? '' });
       v.setExc = () => this.save({ route_mode: 'smart' });

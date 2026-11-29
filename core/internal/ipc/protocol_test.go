@@ -98,6 +98,20 @@ func TestParseRequestAndDispatchErrors(t *testing.T) {
 	}
 }
 
+func TestDarwinSettingsRejectProtectedKillSwitch(t *testing.T) {
+	store, err := settings.OpenForPlatform(t.TempDir(), "darwin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := session.NewManager(engine.NewFake(engine.FakeConfig{}), store.Get)
+	defer manager.Close()
+	server := &Server{Manager: manager, Settings: store}
+	result, _, rpcErr := server.dispatch(context.Background(), Request{Method: "settings.set", Params: json.RawMessage(`{"kill_switch":"always","lan":false}`)}, true)
+	if result != nil || rpcErr == nil || rpcErr.Code != "kill_switch_unsupported" || store.Get().KillSwitch != "off" || !store.Get().LAN {
+		t.Fatalf("protected settings patch: result=%#v error=%#v settings=%#v", result, rpcErr, store.Get())
+	}
+}
+
 func TestSettingsMethodsAndEvent(t *testing.T) {
 	store, err := settings.Open(t.TempDir())
 	if err != nil {

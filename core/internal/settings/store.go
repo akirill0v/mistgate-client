@@ -45,13 +45,15 @@ type Settings struct {
 }
 
 type Store struct {
-	mu      sync.RWMutex
-	path    string
-	value   Settings
-	changes chan struct{}
+	mu           sync.RWMutex
+	path         string
+	value        Settings
+	changes      chan struct{}
+	noKillSwitch bool
 }
 
 var ErrBadParams = errors.New("bad settings parameters")
+var ErrKillSwitchUnsupported = errors.New("kill switch is unavailable in this macOS build")
 
 func Defaults() Settings {
 	return Settings{KillSwitch: "while", LAN: true, Protocol: "auto", RouteMode: "all", RouteRegion: "auto", OnServerDown: "reconnect", AutoSwitch: true, DNS: "auto"}
@@ -69,10 +71,20 @@ func (s Settings) DNSAddrs() []netip.Addr {
 }
 
 func Open(dir string) (*Store, error) {
+	return OpenForPlatform(dir, "")
+}
+
+// OpenForPlatform applies daemon capability policy without rewriting explicit saved settings.
+func OpenForPlatform(dir, platform string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, errors.New("cannot create settings directory")
 	}
-	s := &Store{path: filepath.Join(dir, fileName), value: Defaults(), changes: make(chan struct{}, 1)}
+	defaults := Defaults()
+	noKillSwitch := platform == "darwin"
+	if noKillSwitch {
+		defaults.KillSwitch = "off" // The unsigned utun backend intentionally has no PF integration.
+	}
+	s := &Store{path: filepath.Join(dir, fileName), value: defaults, changes: make(chan struct{}, 1), noKillSwitch: noKillSwitch}
 	data, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
@@ -84,7 +96,11 @@ func Open(dir string) (*Store, error) {
 	if json.Unmarshal(data, &patch) != nil || patch == nil {
 		return s, nil
 	}
-	value := Defaults()
+	// Do not discard a valid saved protection choice if an unrelated setting is invalid.
+	if noKillSwitch {
+		apply(&s.value, "kill_switch", patch["kill_switch"])
+	}
+	value := defaults
 	for key, raw := range patch {
 		if !knownKey(key) {
 			continue
@@ -111,6 +127,9 @@ func (s *Store) Set(patch map[string]json.RawMessage) (Settings, error) {
 		if !apply(&value, key, raw) {
 			return s.value, ErrBadParams
 		}
+	}
+	if _, explicit := patch["kill_switch"]; explicit && s.noKillSwitch && value.KillSwitch != "off" {
+		return s.value, ErrKillSwitchUnsupported
 	}
 	if value == s.value {
 		return s.value, nil

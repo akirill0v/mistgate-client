@@ -278,6 +278,16 @@ export function liveSettings(Base: typeof DCLogic): typeof DCLogic {
       v.ksSet.off = () => this.save({ kill_switch: 'off' });
       v.ksSet.while = () => this.save({ kill_switch: 'while' });
       v.ksYes = () => this.save({ kill_switch: 'always' }); // "always" goes through the design's confirmation first
+      if (isMacOS()) {
+        const [, explanation, legacy, optOut, saveFailed] = words().ksUnavailable;
+        const ksLegacy = !!this.state?.ks && this.state.ks !== 'off';
+        Object.assign(v, { ksChoicesCls: 'hide', ksAsk: false, ksLegacy, ksOptOut: optOut,
+          ksNote: [explanation, ksLegacy && legacy, this.state?.ksSaveFailed && saveFailed].filter(Boolean).join(' ') });
+        v.ksSet.off = () => {
+          this.setState({ ksSaveFailed: false });
+          void rpc<Settings>('settings.set', { kill_switch: 'off' }).then((s) => this.apply(s), () => this.setState({ ksSaveFailed: true }));
+        };
+      }
       v.tg.lan = () => this.save({ lan: !on.lan });
       v.tg.game = () => this.save({ game: !on.game });
       v.tg.wl = () => this.save({ whitelist_auto: !on.wl }); // move to the channel for allowlists by itself

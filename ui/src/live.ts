@@ -583,7 +583,7 @@ export function liveHome(Base: typeof DCLogic): typeof DCLogic {
       // the service opens the network and reports off.
       v.csUnblock = () => (s?.error === 'kill_switch' ? void rpc('settings.set', { kill_switch: 'while' }).catch(() => {}) : this.ask('disconnect'));
       v.det = { on: false }; // the detector's chip is the design's sample until the detectors exist
-      if (v.isErr) v.csS = ''; // the design's line counts tried servers; the service does not report that yet
+      if (v.isErr) v.csS = s?.error === 'kill_switch_unsupported' ? words().ksUnavailable[2] : '';
       if (this.subsList) this.subsVals(v, on ? s : null);
       if (wlSel) v.msTxt.cur = v.cur.ms = '—'; // the channel has no latency number
       return v;

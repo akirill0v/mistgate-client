@@ -279,7 +279,7 @@ func run(ctx context.Context, useFake bool, dataDir, verify string, powerEvents 
 		fmt.Fprintln(os.Stderr, "cannot open the data directory:", err)
 		return err
 	}
-	settingsStore, err := settings.Open(dataDir)
+	settingsStore, err := settings.OpenForPlatform(dataDir, runtime.GOOS)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "cannot open settings:", err)
 		return err
@@ -393,7 +393,9 @@ func run(ctx context.Context, useFake bool, dataDir, verify string, powerEvents 
 			go store.Refresh(ctx, sub) // the store tells the session when the profiles changed
 		}, time.Now)
 	}
-	if configured := settingsStore.Get(); shouldResumeAtStart(configured) || shouldConnectAtStart(configured) {
+	if configured := settingsStore.Get(); runtime.GOOS == "darwin" && configured.KillSwitch != "off" {
+		logger.Warn("automatic connection disabled: " + settings.ErrKillSwitchUnsupported.Error())
+	} else if shouldResumeAtStart(configured) || shouldConnectAtStart(configured) {
 		target := engine.Target{Server: configured.LastServer, Protocol: "auto", Sub: configured.LastSub}
 		resume := shouldResumeAtStart(configured)
 		if resume && savedServerGone(configured, store.Profiles) {
