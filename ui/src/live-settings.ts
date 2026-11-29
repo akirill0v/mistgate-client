@@ -2,7 +2,7 @@
 // As on Home, the design's logic stays as generated; these subclasses feed it the service's state and send its
 // choices to the service. What the service has no setting for yet stays the design's local switch.
 import { clock as hhmm, named as withName, reportOff, reportState, type ReportSub } from './report';
-import { updates } from './updates';
+import { isMacOS, updates } from './updates';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { DCLogic } from './dc';
@@ -304,7 +304,9 @@ export function liveSettings(Base: typeof DCLogic): typeof DCLogic {
         });
         if (p.error) v.pxSub = words().proxyBusy;
       }
-      const soon = new Set([...(u ? [] : [1]), ...(p ? [] : [6])]); // the design's order: conn, sub, priv, look, notif, upd, proxy, about
+      // the design's order: conn, sub, priv, look, notif, upd, proxy, about. Updates come with the Windows installer only,
+      // so the macOS .app shows its section dimmed and closed instead of a check that cannot work.
+      const soon = new Set([...(u ? [] : [1]), ...(p ? [] : [6]), ...(isMacOS() ? [5] : [])]);
       v.nav = v.nav.map((n: any, i: number) => (soon.has(i) ? { ...n, c: 'soon', b: '', bc: 'hide', go: () => {} } : n));
       v.ver = version;
       // Updates: the design's card and words, the updater's state and numbers

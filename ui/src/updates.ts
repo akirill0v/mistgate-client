@@ -3,6 +3,10 @@
 // One state for the whole window: Settings draws it, the start of the app begins a check.
 import { check, type Update } from '@tauri-apps/plugin-updater';
 
+// The Windows installer carries the updater; the macOS .app carries no update channel (this build has no macOS
+// auto-update), so the platform itself says whether there is anything to check for.
+export const isMacOS = (ua = navigator.userAgent) => /Mac OS X/.test(ua);
+
 export type UpState = {
   up: 'latest' | 'checking' | 'available' | 'downloading' | 'ready' | 'failed' | 'badsig';
   version: string; // the new version, when one is known
@@ -27,6 +31,7 @@ export const updates = {
 
   // quiet: a check nobody asked for (the start of the app) does not show "checking" and keeps a failure to itself
   async check(quiet = false) {
+    if (isMacOS()) return; // no updater here: neither the start of the app nor the Settings button reaches the plugin
     // with "install updates automatically" off the app asks nobody by itself: only the button in Settings checks
     if (quiet && !updates.auto()) return;
     if (busy || state.up === 'downloading' || state.up === 'ready') return;
