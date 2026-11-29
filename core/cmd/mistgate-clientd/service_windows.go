@@ -227,7 +227,7 @@ func withServiceDependencies(config mgr.Config) mgr.Config {
 	return config
 }
 
-func uninstall() error {
+func uninstall(_ ...string) error {
 	manager, err := mgr.Connect()
 	if err != nil {
 		return err

@@ -1,3 +1,5 @@
+//go:build cgo
+
 package ipc
 
 import (
@@ -9,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -40,6 +43,7 @@ func TestDarwinRPCPeerGate(t *testing.T) {
 		{"unexpected UID", darwinPeerUID, fmt.Sprintf("[%d]", uid+1), 0600, false},
 		{"credentials unavailable", func(*net.UnixConn) (uint32, error) { return uid, errors.New("unavailable") }, fmt.Sprintf("[%d]", uid), 0600, false},
 		{"missing allow-list", darwinPeerUID, "", 0, false},
+		{"ACL on allow-list", darwinPeerUID, fmt.Sprintf("[%d]", uid), 0600, false},
 		{"unsafe allow-list", darwinPeerUID, fmt.Sprintf("[%d]", uid), 0666, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -53,6 +57,9 @@ func TestDarwinRPCPeerGate(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer os.Remove(list)
+				if tc.name == "ACL on allow-list" {
+					addWriteACL(t, list, "write")
+				}
 			}
 			listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
 			if err != nil {
@@ -99,16 +106,69 @@ func TestDarwinRPCPeerGate(t *testing.T) {
 	}
 }
 
-func TestDarwinSocketRejectsUnsafePath(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "not-a-socket")
+func addWriteACL(t *testing.T, path, permission string) {
+	t.Helper()
+	if out, err := exec.Command("/bin/chmod", "+a", "everyone allow "+permission, path).CombinedOutput(); err != nil {
+		t.Fatalf("add test ACL: %v: %s", err, out)
+	}
+}
+
+func TestDarwinPathRejectsACL(t *testing.T) {
+	dir := t.TempDir()
+	if err := checkDarwinPath(dir, os.ModeDir, 0022, uint32(os.Geteuid())); err != nil {
+		t.Fatal(err)
+	}
+	addWriteACL(t, dir, "add_file")
+	if err := checkDarwinPath(dir, os.ModeDir, 0022, uint32(os.Geteuid())); err == nil {
+		t.Fatal("accepted directory with write ACL")
+	}
+}
+
+func TestDarwinSocketLeaf(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "mistgate-ipc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	uid := uint32(os.Geteuid())
+	path := filepath.Join(dir, "socket")
 	if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if listener, err := listenDarwin(path); err == nil {
+	if listener, err := listenDarwin(path, uid); err == nil {
 		listener.Close()
-		t.Fatal("accepted unsafe socket path")
+		t.Fatal("accepted unsafe socket leaf")
 	}
 	if content, err := os.ReadFile(path); err != nil || string(content) != "keep" {
 		t.Fatalf("unsafe entry modified: %q %v", content, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	live, err := listenDarwin(path, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	if listener, err := listenDarwin(path, uid); err == nil {
+		listener.Close()
+		t.Fatal("replaced a live socket")
+	}
+	before, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live.SetUnlinkOnClose(false)
+	if err := live.Close(); err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := listenDarwin(path, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replaced.Close()
+	after, err := os.Lstat(path)
+	if err != nil || os.SameFile(before, after) {
+		t.Fatalf("stale socket not replaced: %v", err)
 	}
 }

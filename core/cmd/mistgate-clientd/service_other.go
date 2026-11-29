@@ -18,4 +18,4 @@ func runAsService(run func(context.Context, <-chan time.Duration) error) (bool, 
 }
 func serviceStderrTo(file *os.File) {}
 func install(args []string) error   { return errors.New("install: not supported on this OS") }
-func uninstall() error              { return errors.New("uninstall: not supported on this OS") }
+func uninstall(_ ...string) error   { return errors.New("uninstall: not supported on this OS") }

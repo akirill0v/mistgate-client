@@ -18,7 +18,8 @@ import (
 )
 
 const DarwinUIDList = DarwinDataDir + "/allowed-uids.json"
-const darwinSocket = "/private/var/run/mistgate.sock" // /var is the macOS symlink to /private/var.
+const DarwinSocketDir = "/Library/Application Support/MistgateIPC"
+const darwinSocket = DarwinSocketDir + "/mistgate.sock"
 const maxUIDList = 64 << 10
 
 // CheckDarwinRootPath rejects symlinks and untrusted ownership or write permissions
@@ -28,26 +29,23 @@ func CheckDarwinRootPath(path string, kind os.FileMode, forbidden os.FileMode) e
 		return fmt.Errorf("noncanonical system path: %s", path)
 	}
 	if path != "/" {
-		parent := filepath.Dir(path)
-		mask := os.FileMode(0022)
-		// macOS owns /private/var/run as root:daemon (GID 1) and permits this system group to write.
-		if parent == "/private/var/run" {
-			mask = 0002
-		}
-		if err := CheckDarwinRootPath(parent, os.ModeDir, mask); err != nil {
+		if err := CheckDarwinRootPath(filepath.Dir(path), os.ModeDir, 0022); err != nil {
 			return err
 		}
 	}
+	return checkDarwinPath(path, kind, forbidden, 0)
+}
+
+func checkDarwinPath(path string, kind os.FileMode, forbidden os.FileMode, owner uint32) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
 	stat := info.Sys().(*syscall.Stat_t)
-	if stat.Uid != 0 || info.Mode().Type() != kind || info.Mode().Perm()&forbidden != 0 ||
-		(path == "/private/var/run" && info.Mode().Perm()&0020 != 0 && stat.Gid != 1) {
+	if stat.Uid != owner || info.Mode().Type() != kind || info.Mode().Perm()&forbidden != 0 {
 		return fmt.Errorf("unsafe system path: %s", path)
 	}
-	return nil
+	return checkDarwinACL(path, -1)
 }
 
 func readDarwinUIDs(path string, owner uint32) ([]uint32, error) {
@@ -63,6 +61,9 @@ func readDarwinUIDs(path string, owner uint32) ([]uint32, error) {
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Sys().(*syscall.Stat_t).Uid != owner {
 		return nil, errors.New("unsafe Darwin IPC allow-list")
+	}
+	if err := checkDarwinACL(path, fd); err != nil {
+		return nil, err
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxUIDList+1))
 	if err != nil {
@@ -87,7 +88,12 @@ func readDarwinUIDs(path string, owner uint32) ([]uint32, error) {
 }
 
 // ReadDarwinUIDs reads the current root-managed policy, with no automatic enrollment.
-func ReadDarwinUIDs() ([]uint32, error) { return readDarwinUIDs(DarwinUIDList, 0) }
+func ReadDarwinUIDs() ([]uint32, error) {
+	if err := CheckDarwinRootPath(DarwinDataDir, os.ModeDir, 0027); err != nil {
+		return nil, fmt.Errorf("unsafe Darwin data directory: %v", err)
+	}
+	return readDarwinUIDs(DarwinUIDList, 0)
+}
 
 func darwinPeerUID(conn *net.UnixConn) (uint32, error) {
 	raw, err := conn.SyscallConn()
@@ -111,16 +117,8 @@ func darwinPeerUID(conn *net.UnixConn) (uint32, error) {
 	return cred.Uid, nil
 }
 
-func listenDarwin(path string) (*net.UnixListener, error) {
-	dir := filepath.Dir(path)
-	forbidden := os.FileMode(0022)
-	if dir == "/private/var/run" {
-		forbidden = 0002
-	}
-	if err := CheckDarwinRootPath(dir, os.ModeDir, forbidden); err != nil {
-		return nil, err
-	}
-	if err := CheckDarwinRootPath(path, os.ModeSocket, 0); err == nil {
+func listenDarwin(path string, owner uint32) (*net.UnixListener, error) {
+	if err := checkDarwinPath(path, os.ModeSocket, 0, owner); err == nil {
 		probe, err := net.DialTimeout("unix", path, time.Second)
 		if err == nil {
 			probe.Close()
@@ -147,6 +145,21 @@ func listenDarwin(path string) (*net.UnixListener, error) {
 	return listener, nil
 }
 
+// CheckDarwinSocketDir requires a root-controlled namespace that clients can traverse.
+func CheckDarwinSocketDir() error {
+	if err := CheckDarwinRootPath(DarwinSocketDir, os.ModeDir, 0022); err != nil {
+		return err
+	}
+	info, err := os.Lstat(DarwinSocketDir)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm() != 0755 {
+		return fmt.Errorf("Darwin IPC directory must have mode 0755: %s", DarwinSocketDir)
+	}
+	return nil
+}
+
 func runPipeServer(ctx context.Context, server *Server) error {
 	if err := CheckDarwinRootPath(DarwinDataDir, os.ModeDir, 0027); err != nil {
 		return err
@@ -160,7 +173,10 @@ func runPipeServer(ctx context.Context, server *Server) error {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("lock daemon data directory: %w", err)
 	}
-	listener, err := listenDarwin(darwinSocket)
+	if err := CheckDarwinSocketDir(); err != nil {
+		return err
+	}
+	listener, err := listenDarwin(darwinSocket, 0)
 	if err != nil {
 		return err
 	}

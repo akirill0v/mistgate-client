@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -114,36 +115,90 @@ func install(args []string) error {
 	if err := checkDarwinDataDir(); err != nil {
 		return err
 	}
+	if err := os.Mkdir(ipc.DarwinSocketDir, 0755); err == nil {
+		if err := os.Chmod(ipc.DarwinSocketDir, 0755); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if err := ipc.CheckDarwinSocketDir(); err != nil {
+		return err
+	}
 	if err := ipc.CheckDarwinRootPath(filepath.Dir(daemonPlist), os.ModeDir, 0022); err != nil {
 		return err
 	}
-	if err := writeDarwinFile(daemonPlist, []byte(daemonPlistContent), 0644, false); err != nil {
+	return bootstrapDarwin(daemonPlist, checkDarwinPlist, runLaunchctl)
+}
+
+func bootstrapDarwin(path string, check func(string) error, launchctl func(...string) error) error {
+	if err := writeDarwinFile(path, []byte(daemonPlistContent), 0644, false); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	if err := runLaunchctl("bootstrap", "system", daemonPlist); err != nil {
-		return fmt.Errorf("plist was written; review launchd state before retrying: %w", err)
+	if err := check(path); err != nil {
+		return err
+	}
+	if err := launchctl("bootstrap", "system", path); err != nil {
+		return fmt.Errorf("bootstrap failed; the verified plist was retained at %s (retry install after resolving launchd state): %w", path, err)
 	}
 	return nil
 }
 
-func uninstall() error {
+func checkDarwinPlist(path string) error {
+	if err := ipc.CheckDarwinRootPath(path, 0, 0022); err != nil {
+		return err
+	}
+	return checkDarwinPlistContent(path)
+}
+
+func checkDarwinPlistContent(path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, int64(len(daemonPlistContent)+1)))
+	if err != nil {
+		return err
+	}
+	if string(data) != daemonPlistContent {
+		return fmt.Errorf("refusing to use non-Mistgate launchd plist at %s", path)
+	}
+	return nil
+}
+
+func parseDarwinUninstall(args []string) (bool, error) {
+	if len(args) == 0 {
+		return false, nil
+	}
+	if len(args) == 1 && args[0] == "--already-unloaded" {
+		return true, nil
+	}
+	return false, errors.New("usage: mistgate-clientd uninstall [--already-unloaded]")
+}
+
+func uninstall(args ...string) error {
+	alreadyUnloaded, err := parseDarwinUninstall(args)
+	if err != nil {
+		return err
+	}
 	if err := requireDarwinRoot(); err != nil {
 		return err
 	}
-	if err := ipc.CheckDarwinRootPath(daemonPlist, 0, 0022); err != nil {
+	return uninstallDarwin(daemonPlist, alreadyUnloaded, checkDarwinPlist, runLaunchctl)
+}
+
+func uninstallDarwin(path string, alreadyUnloaded bool, check func(string) error, launchctl func(...string) error) error {
+	if err := check(path); err != nil {
 		return err
 	}
-	if err := checkDarwinExecutable(); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	if !alreadyUnloaded {
+		if err := launchctl("bootout", "system/"+daemonLabel); err != nil {
+			return fmt.Errorf("plist retained; if you independently confirm the system job is absent, retry uninstall --already-unloaded: %w", err)
+		}
 	}
-	if err := runLaunchctl("bootout", "system/"+daemonLabel); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
-	}
-	if err := os.Remove(daemonPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	// Keep subscription data and the allow-list; removing the service is not a data wipe.
-	return os.Remove(daemonPlist)
+	// The package owns the binary; keep it, the private data and the socket namespace.
+	return os.Remove(path)
 }
 
 func runLaunchctl(args ...string) error {
@@ -152,10 +207,6 @@ func runLaunchctl(args ...string) error {
 	out, err := exec.CommandContext(ctx, "/bin/launchctl", args...).CombinedOutput()
 	if err == nil {
 		return nil
-	}
-	var status *exec.ExitError
-	if args[0] == "bootout" && errors.As(err, &status) && status.ExitCode() == int(syscall.ESRCH) {
-		return syscall.ESRCH
 	}
 	return fmt.Errorf("launchctl %s: %w: %s", args[0], err, bytes.TrimSpace(out))
 }

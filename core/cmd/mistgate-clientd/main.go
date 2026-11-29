@@ -41,7 +41,7 @@ func main() {
 	}
 	usage := func() {
 		if runtime.GOOS == "darwin" {
-			fmt.Fprintln(os.Stderr, "usage: mistgate-clientd run | allow-uid <UID> | install | uninstall")
+			fmt.Fprintln(os.Stderr, "usage: mistgate-clientd run | allow-uid <UID> | install | uninstall [--already-unloaded]")
 		} else {
 			fmt.Fprintln(os.Stderr, "usage: mistgate-clientd run [-fake] [-data <dir>] [-verify host:port] | allow <SID> | install [run flags] | uninstall")
 		}
@@ -65,10 +65,8 @@ func main() {
 		var err error
 		if os.Args[1] == "install" {
 			err = install(os.Args[2:])
-		} else if runtime.GOOS == "darwin" && len(os.Args) != 2 {
-			usage()
 		} else {
-			err = uninstall()
+			err = uninstall(os.Args[2:]...)
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
