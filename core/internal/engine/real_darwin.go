@@ -177,7 +177,7 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 	}
 	closeTun := sync.OnceValue(raw.Close)
 	cleanup = append(cleanup, closeTun)
-	name, err := raw.Name()
+	tunName, err := raw.Name()
 	if err != nil {
 		return Info{}, err
 	}
@@ -187,7 +187,7 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 		return Info{}, err
 	}
 	cleanup = append(cleanup, func() error { bridge.Close(); return nil })
-	clear, err := r.ops.configure(startup, name, dns, closeTun)
+	clear, err := r.ops.configure(startup, tunName, dns, closeTun)
 	if clear != nil {
 		cleanup = append(cleanup, clear)
 	}
@@ -206,7 +206,7 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 		return Info{}, failure("tunnel_failed", "utun packet I/O failed during setup")
 	default:
 	}
-	if err := r.ops.checkRoutes(name); err != nil {
+	if err := r.ops.checkRoutes(tunName); err != nil {
 		return Info{}, &Failure{Code: "tunnel_failed", Err: err}
 	}
 	now, err := r.ops.uplink(startup)
@@ -238,7 +238,7 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 			case <-packetTun.fatal:
 			case <-ticker.C:
 				now, err := r.ops.uplink(life)
-				if err == nil && now == uplink && r.ops.checkRoutes(name) == nil {
+				if err == nil && now == uplink && r.ops.checkRoutes(tunName) == nil {
 					continue
 				}
 			}
@@ -246,7 +246,7 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 			return
 		}
 	}()
-	name = p.Name
+	name := p.Name
 	if name == "" {
 		name = p.ID
 	}

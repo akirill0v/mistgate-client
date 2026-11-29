@@ -58,6 +58,7 @@ func TestDarwinLifecycle(t *testing.T) {
 				return []profile.Profile{{ID: "fake", Name: "fake", Protocol: "hysteria2", Verify: "192.0.2.5:8443"}}, nil
 			}, func() settings.Settings { return settings.Settings{RouteMode: "all"} }, nil)
 			var offline, routeLost atomic.Bool
+			routeTick := make(chan struct{}, 2)
 			readFail := make(chan struct{})
 			var order []string
 			errFake := errors.New("injected failure")
@@ -90,7 +91,15 @@ func TestDarwinLifecycle(t *testing.T) {
 					}
 					return clear, nil
 				},
-				checkRoutes: func(string) error {
+				checkRoutes: func(name string) error {
+					if name != "utun42" {
+						t.Errorf("route check interface = %q, want utun42", name)
+						return errFake
+					}
+					select {
+					case routeTick <- struct{}{}:
+					default:
+					}
 					if routeLost.Load() {
 						return errFake
 					}
@@ -135,6 +144,15 @@ func TestDarwinLifecycle(t *testing.T) {
 						t.Fatal("no network change signal")
 					}
 				} else {
+					<-routeTick // setup check
+					select {
+					case <-routeTick:
+					case <-time.After(3 * time.Second):
+						t.Fatal("no healthy watchdog tick")
+					}
+					if b, _ := r.active(); b == nil {
+						t.Fatal("healthy watchdog dropped tunnel")
+					}
 					r.Stop()
 				}
 			}
