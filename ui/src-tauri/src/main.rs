@@ -393,7 +393,7 @@ fn show_main(app: AppHandle, screen: Option<String>) {
 
 /// Start the window at login: a LaunchAgent on macOS, the user's Run key on Windows.
 #[tauri::command]
-fn autostart(app: AppHandle, enabled: Option<bool>, minimized: Option<bool>) -> Result<bool, String> {
+fn autostart(app: AppHandle, enabled: Option<bool>, minimized: Option<bool>) -> Result<&'static str, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -414,7 +414,7 @@ fn autostart(app: AppHandle, enabled: Option<bool>, minimized: Option<bool>) -> 
             return Err("the Run key could not be written".into());
         }
         let _ = app;
-        Ok(enabled)
+        Ok(if enabled { "current" } else { "absent" })
     }
     #[cfg(target_os = "macos")]
     {
@@ -436,44 +436,58 @@ fn autostart(app: AppHandle, enabled: Option<bool>, minimized: Option<bool>) -> 
 
 // Update only the user's on-disk definition for the next login; do not load or stop jobs in this session.
 #[cfg(target_os = "macos")]
-fn login_agent(path: &std::path::Path, label: &str, bundle: &str, exe: &str, enabled: Option<bool>) -> Result<bool, Box<dyn std::error::Error>> {
+fn login_agent(path: &std::path::Path, label: &str, bundle: &str, exe: &str, enabled: Option<bool>) -> Result<&'static str, Box<dyn std::error::Error>> {
     use plist::Value;
     use std::fs;
     use std::io::ErrorKind::NotFound;
 
-    if enabled == Some(false) {
-        match fs::remove_file(path) {
-            Ok(()) => {},
-            Err(e) if e.kind() == NotFound => {},
-            Err(e) => return Err(e.into()),
-        }
-        return Ok(false);
-    }
     let expected = Value::Dictionary([
         ("Label", Value::String(label.into())),
         ("AssociatedBundleIdentifiers", Value::Array(vec![Value::String(bundle.into())])),
         ("ProgramArguments", Value::Array(vec![Value::String(exe.into()), Value::String(LOGIN_ARG.into())])),
         ("RunAtLoad", Value::Boolean(true)),
     ].into_iter().collect());
-    let current = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => {
-            let file = fs::File::open(path)?;
-            Value::from_reader(file).is_ok_and(|value| value == expected)
-        }
-        Ok(_) => false,
-        Err(e) if e.kind() == NotFound => false,
+    let status = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => match Value::from_reader(fs::File::open(path)?) {
+            Ok(value) if value == expected => "current",
+            Ok(value) if value.as_dictionary().is_some_and(|dict| {
+                dict.get("Label").and_then(Value::as_string) == Some(label)
+                    && dict.get("AssociatedBundleIdentifiers").and_then(Value::as_array).is_some_and(|ids| {
+                        ids.is_empty() || ids.as_slice() == [Value::String(bundle.into())]
+                    })
+                    && dict.get("ProgramArguments").and_then(Value::as_array).is_some_and(|args| {
+                        args.len() == 2 && args[1].as_string() == Some(LOGIN_ARG)
+                    })
+            }) => "stale",
+            Ok(_) => "foreign",
+            Err(error) if error.is_io() => return Err(error.into()),
+            Err(_) => "stale", // Explicit recovery for the reserved legacy file with malformed XML.
+        },
+        Ok(_) => "foreign",
+        Err(e) if e.kind() == NotFound => "absent",
         Err(e) => return Err(e.into()),
     };
-    if enabled == Some(true) && !current {
+    if enabled.is_some() && status == "foreign" {
+        return Err("a different definition occupies the Mistgate LaunchAgent path; it was not changed".into());
+    }
+    if enabled == Some(false) {
+        match fs::remove_file(path) {
+            Ok(()) => {},
+            Err(e) if e.kind() == NotFound => {},
+            Err(e) => return Err(e.into()),
+        }
+        return Ok("absent");
+    }
+    if enabled == Some(true) && status != "current" {
         let dir = path.parent().ok_or("missing LaunchAgent directory")?;
         fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         expected.to_writer_xml(file.as_file_mut())?;
         file.as_file().sync_all()?;
         file.persist(path)?;
-        return Ok(true);
+        return Ok("current");
     }
-    Ok(current)
+    Ok(status)
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -483,16 +497,28 @@ fn login_agent_escapes_and_repairs_registration() {
     let path = root.path().join("LaunchAgents/Mistgate.plist");
     let update = |exe, enabled| login_agent(&path, "Mistgate", "net.mistgate.client", exe, enabled).unwrap();
     let exe = "/Applications/R&D <Test>.app/Contents/MacOS/mistgate";
-    assert!(!update(exe, None));
-    assert!(update(exe, Some(true)));
-    assert!(update(exe, None));
-    assert!(!update("/old/path", None));
-    std::fs::write(&path, "not a plist").unwrap();
-    assert!(!update(exe, None));
-    assert!(update(exe, Some(true)));
-    assert!(update(exe, None));
-    assert!(!update(exe, Some(false)));
+    assert_eq!(update(exe, None), "absent");
+    assert_eq!(update(exe, Some(true)), "current");
+    assert_eq!(update(exe, None), "current");
+    assert_eq!(update("/new/path", None), "stale");
+    assert_eq!(update("/new/path", Some(true)), "current");
+    assert_eq!(update(exe, None), "stale");
+    assert_eq!(update(exe, Some(false)), "absent");
     assert!(!path.exists());
+    std::fs::write(&path, "not a plist").unwrap();
+    assert_eq!(update(exe, None), "stale");
+    assert_eq!(update(exe, Some(true)), "current");
+    assert_eq!(update(exe, None), "current");
+    let mut foreign = plist::Value::from_file(&path).unwrap();
+    foreign.as_dictionary_mut().unwrap().insert(
+        "AssociatedBundleIdentifiers".into(), plist::Value::Array(vec![plist::Value::String("net.other.client".into())]),
+    );
+    foreign.to_file_xml(&path).unwrap();
+    assert_eq!(update(exe, None), "foreign");
+    for enabled in [true, false] {
+        assert!(login_agent(&path, "Mistgate", "net.mistgate.client", exe, Some(enabled)).is_err());
+    }
+    assert_eq!(plist::Value::from_file(path).unwrap(), foreign);
 }
 
 /// A "mistgate://add?url=<subscription link>" link, as a subscription page's "add to the app" button gives it: the

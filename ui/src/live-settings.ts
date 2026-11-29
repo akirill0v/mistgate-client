@@ -14,6 +14,7 @@ import { notifyOn, setNotify, startNotify, type NotifyKey } from './live-notify'
 type Status = { state: string; server: string; server_id?: string; protocol?: string };
 // the local proxy as `proxy.get` reports it; the password goes to this window only and is never kept or logged here
 type Proxy = { on: boolean; lan: boolean; host: string; socks_port: number; http_port: number; user: string; password: string; error: string };
+type LoginStatus = 'absent' | 'current' | 'stale' | 'foreign';
 type Settings = { kill_switch: 'off' | 'while' | 'always'; lan: boolean; protocol: 'auto' | 'hysteria2' | 'awg' | 'vless' | 'trusttunnel'; game: boolean; autoconnect: boolean; whitelist_auto?: boolean };
 
 const rpc = <T>(method: string, params: object = {}) => invoke<T>('rpc', { method, params });
@@ -130,14 +131,16 @@ export function liveSettings(Base: typeof DCLogic): typeof DCLogic {
   return class LiveSettings extends (liveChip(Base) as any) {
     subs: Sub[] = [];
     loginBusy = false;
-    setLoginState = (auto: boolean) => this.setState((old: any) => ({ on: { ...old?.on, auto } }));
+    setLoginState = (loginStatus: LoginStatus) => this.setState((old: any) => ({
+      loginStatus, on: { ...old?.on, auto: loginStatus === 'current' || loginStatus === 'stale' },
+    }));
     proxy: Proxy | null = null;
     loadProxy = () => rpc<Proxy>('proxy.get').then((p) => { this.proxy = p; this.setState({ px: !p.on ? 'off' : p.lan ? 'lan' : 'on' }); }, () => {});
     // the proxy starts and stops a moment after the setting changes: ask again once it has
     setProxy(patch: object) { void rpc('settings.set', patch).then(this.loadProxy).then(() => setTimeout(this.loadProxy, 700), () => {}); }
     mounted() {
       void this.loadProxy();
-      if (isMacOS()) void invoke<boolean>('autostart').then(this.setLoginState, (error) => console.error('Could not read next-login configuration:', error));
+      if (isMacOS()) void invoke<LoginStatus>('autostart').then(this.setLoginState, (error) => console.error('Could not read next-login configuration:', error));
       const subs = (list: Sub[]) => { this.subs = list; this.forceUpdate(); };
       this.off.push(listen<{ subs: Sub[] }>('mg://subs', (e) => subs(e.payload.subs)));
       rpc<{ subs: Sub[] }>('subs.list').then((r) => subs(r.subs), () => {});
@@ -161,6 +164,22 @@ export function liveSettings(Base: typeof DCLogic): typeof DCLogic {
     }
     componentDidUpdate(...a: unknown[]) {
       super.componentDidUpdate?.(...a);
+      if (isMacOS()) {
+        const row = document.querySelector('.sx-row:has(.g-computer):has(button.sw)');
+        const text = row?.querySelector('.tx');
+        const status = this.state?.loginStatus;
+        const warning = status === 'stale' ? 'An outdated or invalid entry may still run at next login. Turn this off to remove it.'
+          : status === 'foreign' ? 'Another definition occupies the login entry. Mistgate will not change it.' : '';
+        let note = text?.querySelector('[data-login-status]');
+        if (warning && text && !note) {
+          note = document.createElement('span');
+          note.setAttribute('data-login-status', '');
+          note.setAttribute('role', 'status');
+          text.append(note);
+        }
+        if (!warning) note?.remove();
+        else if (note && note.textContent !== warning) note.textContent = warning;
+      }
       // About: the design names the MIT licence; the code is under AGPL-3.0
       const text = document.querySelector('.sx-row:has(.g-code-brackets) .tx > span');
       if (text?.textContent?.includes('MIT')) {
@@ -276,13 +295,15 @@ export function liveSettings(Base: typeof DCLogic): typeof DCLogic {
           if (this.loginBusy) return;
           this.loginBusy = true;
           try {
-            const previous = await invoke<boolean>('autostart');
+            const previous = await invoke<LoginStatus>('autostart');
             this.setLoginState(previous);
-            const enabled = !previous;
+            if (previous === 'foreign') throw new Error('Another definition occupies the Mistgate LaunchAgent path; it was not changed.');
+            if (previous === 'stale' && !window.confirm('Remove the outdated or invalid Mistgate entry for next login?')) return;
+            const enabled = previous === 'absent';
             const settings = await rpc<Settings>('settings.get');
             this.apply(await rpc<Settings>('settings.set', { autoconnect: enabled }));
             try {
-              this.setLoginState(await invoke<boolean>('autostart', { enabled }));
+              this.setLoginState(await invoke<LoginStatus>('autostart', { enabled }));
             } catch (error) {
               try {
                 this.apply(await rpc<Settings>('settings.set', { autoconnect: settings.autoconnect }));
