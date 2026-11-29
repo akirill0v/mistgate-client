@@ -3,7 +3,9 @@
 Use a disposable macOS arm64 machine or VM. This is an unsigned local .app,
 not a release: no Apple distribution signing, notarization, installer, signature-based
 IPC identity checks, or macOS updater. Per-app rules are unsupported; they are
-not applied as global rules.
+not applied as global rules. The macOS app does not provide a kill switch:
+its experimental PF adapter is not wired into the VPN. Do not rely on traffic
+being blocked when the tunnel fails or disconnects.
 
 ## Build
 
@@ -13,6 +15,9 @@ and pnpm installed, and no signing or bundle configuration overrides:
 ```sh
 cd ui
 pnpm install --frozen-lockfile
+export CC="$(xcrun --find clang)"
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+export LIBRARY_PATH="$SDKROOT/usr/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 pnpm bundle
 ```
 
@@ -64,6 +69,10 @@ fallback. A different local build can lose access to the existing key under the
 item's default ACL, making saved subscriptions unreadable. Preserve the old
 helper and encrypted data before a replacement test; do not delete the key to
 work around an access failure.
+
+**GUI autostart:** Changes take effect at the next login. If Mistgate cannot
+verify that an existing LaunchAgent belongs to it, it leaves the file unchanged.
+Inspect that registration before attempting manual recovery.
 
 ## Disposable smoke checklist (not a readiness claim)
 
