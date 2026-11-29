@@ -186,7 +186,7 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 	r.geo.SetPanelSites(panelSites(p.PanelSplit), p.PanelBlockAds)
 	cleanup = append(cleanup, func() error { r.geo.SetPanelSites(nil, false); return nil })
 	var doh *dohResolver
-	if p.PanelDoH != "" && len(configured.DNSAddrs()) == 0 {
+	if darwinPanelDoH(p, configured.DNSAddrs()) {
 		doh = newDoH(scopedLife, p.PanelDoH, p.PanelDoHIPs, out, dns[0])
 		cleanup = append(cleanup, func() error { doh.close(); return nil })
 	}
@@ -434,6 +434,11 @@ func resolveServerVia(ctx context.Context, resolver *net.Resolver, host string) 
 		}
 	}
 	return addresses[0].Unmap(), nil
+}
+
+// AmneziaWG uses its configured tunnel DNS, not the panel DoH resolver.
+func darwinPanelDoH(p profile.Profile, customDNS []netip.Addr) bool {
+	return p.Protocol != "awg" && p.PanelDoH != "" && len(customDNS) == 0
 }
 
 func connectDarwin(ctx, lifetime context.Context, p profile.Profile, u netcfg.Uplink, dns []netip.Addr, mtu int) (outbound, func() error, error) {

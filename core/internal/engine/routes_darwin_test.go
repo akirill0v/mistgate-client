@@ -14,6 +14,22 @@ import (
 	"github.com/mistgate/mistgate-client/core/internal/settings"
 )
 
+func TestDarwinPanelDoHPolicy(t *testing.T) {
+	for _, protocol := range []string{"awg", "hysteria2", "vless", "trusttunnel"} {
+		p := profile.Profile{Protocol: protocol, PanelDoH: "https://example.org/dns-query"}
+		if got := darwinPanelDoH(p, nil); got != (protocol != "awg") {
+			t.Errorf("%s panel DoH = %t", protocol, got)
+		}
+		if darwinPanelDoH(p, []netip.Addr{netip.MustParseAddr("192.0.2.1")}) {
+			t.Errorf("%s overrode custom DNS", protocol)
+		}
+		p.PanelDoH = ""
+		if darwinPanelDoH(p, nil) {
+			t.Errorf("%s enabled an absent resolver", protocol)
+		}
+	}
+}
+
 func TestDarwinLiveDestinationPolicy(t *testing.T) {
 	conf := settings.Settings{RouteMode: "all", RouteRegion: "auto"}
 	r := NewReal(nil, func() settings.Settings { return conf }, nil)
