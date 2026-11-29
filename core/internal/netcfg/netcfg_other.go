@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !darwin
 
-// Package netcfg is Windows-only for now; the Darwin path arrives with the utun transport.
+// Package netcfg configures native tunnel networking.
 package netcfg
