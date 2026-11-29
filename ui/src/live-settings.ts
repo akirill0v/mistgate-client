@@ -33,14 +33,16 @@ function setLang(lang: string) {
   location.reload();
 }
 
-// What the shell (the Rust side) keeps for the window: whether the × hides to the tray, and the Run key.
-// "Connect when Windows starts" is both halves: the window starts with Windows, and the service connects on its own.
+// Start at login has two halves: the shell starts the window, and the service connects on its own.
 const flag = (key: string, fallback: boolean) => (pref.get(key) ? pref.get(key) === '1' : fallback);
 export const shellPrefs = () => ({ auto: flag('auto', false), min: flag('min', true), tray: flag('tray', true) });
 function applyShell(changed?: 'auto' | 'min' | 'tray') {
   const p = shellPrefs();
-  void invoke('shell_prefs', { closeToTray: p.tray });
-  if (changed === 'auto' || changed === 'min') void invoke('autostart', { enabled: p.auto, minimized: p.min }).catch(() => {});
+  void invoke('shell_prefs', { closeToTray: p.tray, minimized: p.min }).catch((error) => console.warn('Shell preferences:', error));
+  // The macOS LaunchAgent uses the current minimized preference when the webview starts.
+  if (!isMacOS() && (changed === 'auto' || changed === 'min')) {
+    void invoke('autostart', { enabled: p.auto, minimized: p.min }).catch((error) => console.warn('Autostart:', error));
+  }
 }
 export function startShell() {
   applyShell();
@@ -265,7 +267,26 @@ export function liveSettings(Base: typeof DCLogic): typeof DCLogic {
         this.setState((old: any) => ({ on: Object.assign({}, old?.on, { [key]: !shell[key] }) }));
       };
       // what is shown is the service's setting: flip that, and bring the window's own half in line with it
-      v.tg.auto = () => { const next = !on.auto; pref.set('auto', next ? '1' : '0'); applyShell('auto'); this.save({ autoconnect: next }); };
+      v.tg.auto = async () => {
+        const next = !on.auto;
+        if (isMacOS()) {
+          try {
+            await invoke('autostart', { enabled: next, minimized: shell.min });
+          } catch (error) {
+            window.alert(String(error));
+            return;
+          }
+          try {
+            this.apply(await rpc<Settings>('settings.set', { autoconnect: next }));
+          } catch (error) {
+            window.alert(`Launch at login is ${next ? 'enabled' : 'disabled'}, but the service setting could not be saved: ${error}`);
+          }
+        } else {
+          pref.set('auto', next ? '1' : '0');
+          applyShell('auto');
+          this.save({ autoconnect: next });
+        }
+      };
       // notifications: the window's own switches (live-notify reads them when something happens)
       for (const key of ['nt', 'n0', 'n1', 'n2', 'n3', 'n4'] as NotifyKey[]) {
         v.tg[key] = () => {

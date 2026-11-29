@@ -19,9 +19,32 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, State, WindowEvent};
 #[cfg(not(target_os = "macos"))]
 use tauri::{PhysicalPosition, PhysicalSize};
 
+#[cfg(target_os = "macos")]
+use tauri_plugin_autostart::ManagerExt as _;
+#[cfg(target_os = "macos")]
+use tauri_plugin_notification::NotificationExt as _;
+
+#[cfg(target_os = "macos")]
+const LOGIN_ARG: &str = "--mistgate-login";
+
+#[cfg(target_os = "macos")]
+fn login_launch_requested(args: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    args.into_iter().skip(1).any(|arg| arg.as_ref() == LOGIN_ARG)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn login_launch_requires_an_explicit_argument() {
+    assert!(!login_launch_requested(["--mistgate-login"]));
+    assert!(!login_launch_requested(["mistgate", "--minimized"]));
+    assert!(login_launch_requested(["mistgate", "--mistgate-login"]));
+}
+
 const TRAY_WIDTH: f64 = 372.0; // the design's quick panel (356) and a little air for its edge
 
 struct Shell {
+    #[cfg(target_os = "macos")]
+    login_launch: AtomicBool,
     close_to_tray: AtomicBool,
     // Tray icon centre and top (physical pixels), or centre and bottom (macOS screen points).
     anchor: Mutex<(f64, f64)>,
@@ -110,8 +133,14 @@ fn tray_fit(app: AppHandle, shell: State<'_, Shell>, height: f64) {
 }
 
 #[tauri::command]
-fn shell_prefs(shell: State<'_, Shell>, close_to_tray: bool) {
+fn shell_prefs(app: AppHandle, shell: State<'_, Shell>, close_to_tray: bool, minimized: bool) {
     shell.close_to_tray.store(close_to_tray, Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    if shell.login_launch.swap(false, Ordering::Relaxed) && !minimized {
+        show_main_window(&app, None);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, minimized);
 }
 
 /// Quitting the window. The VPN is the service's and stays as it is, unless the user chose "disconnect on exit":
@@ -228,10 +257,11 @@ fn clipboard_text() -> String {
 // notification centre starts nothing. Upgrade = a COM activator registered by the installer.
 #[tauri::command]
 fn notify(app: AppHandle, title: String, body: String) -> Result<(), String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    let short = |text: String, max: usize| text.chars().filter(|c| !c.is_control()).take(max).collect::<String>();
     #[cfg(windows)]
     {
         use tauri_winrt_notification::Toast;
-        let short = |text: String, max: usize| text.chars().filter(|c| !c.is_control()).take(max).collect::<String>();
         let dev = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.ends_with("target/debug") || dir.ends_with("target/release"))).unwrap_or(false);
         let id = if dev { Toast::POWERSHELL_APP_ID.to_string() } else { app.config().identifier.clone() };
         Toast::new(&id)
@@ -244,8 +274,13 @@ fn notify(app: AppHandle, title: String, body: String) -> Result<(), String> {
             .show()
             .map_err(|_| "the notification could not be shown".to_string())
     }
-    // ponytail: the WKWebView notification path is task 4's; until then the window is told so instead of failing silently.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // The plugin acknowledges dispatch, not delivery by Notification Center.
+        app.notification().builder().title(short(title, 80)).body(short(body, 240))
+            .show().map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (app, title, body);
         Err("notifications are not available on this system".to_string())
@@ -358,10 +393,9 @@ fn show_main(app: AppHandle, screen: Option<String>) {
     show_main_window(&app, screen);
 }
 
-/// Start the window with Windows: the user's Run key. ponytail: reg.exe instead of a registry crate; the installer
-/// may take this over.
+/// Start the window at login: a LaunchAgent on macOS, the user's Run key on Windows.
 #[tauri::command]
-fn autostart(enabled: bool, minimized: bool) -> Result<(), String> {
+fn autostart(app: AppHandle, enabled: bool, minimized: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -379,9 +413,27 @@ fn autostart(enabled: bool, minimized: bool) -> Result<(), String> {
         if !status.success() && enabled {
             return Err("the Run key could not be written".into());
         }
+        let _ = app;
+        Ok(())
     }
-    let _ = (enabled, minimized);
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        let _ = minimized; // The login invocation reads this preference from the main webview.
+        let launch = app.autolaunch();
+        let is_enabled = || launch.is_enabled().map_err(|e| e.to_string());
+        if is_enabled()? != enabled {
+            (if enabled { launch.enable() } else { launch.disable() }).map_err(|e| e.to_string())?;
+            if is_enabled()? != enabled {
+                return Err("the login LaunchAgent did not change state".into());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (app, enabled, minimized);
+        Err("launch at login is not available on this system".into())
+    }
 }
 
 /// A "mistgate://add?url=<subscription link>" link, as a subscription page's "add to the app" button gives it: the
@@ -457,6 +509,10 @@ fn main() {
         // One Mistgate per user session: a second start hands its arguments to the first and leaves. The first
         // brings its window up, and takes a mistgate:// link if that is what the start was for.
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            #[cfg(target_os = "macos")]
+            if login_launch_requested(&args) {
+                return;
+            }
             if !offer_link(app, &args) {
                 show_main_window(app, None);
             }
@@ -464,8 +520,16 @@ fn main() {
     // Updates replace a Windows installer: the macOS .app carries no updater (nor signing, nor installer).
     #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .plugin(tauri_plugin_autostart::Builder::new()
+            .macos_launcher(tauri_plugin_autostart::MacosLauncher::LaunchAgent)
+            .arg(LOGIN_ARG).build())
+        .plugin(tauri_plugin_notification::init());
     builder
         .manage(Shell {
+            #[cfg(target_os = "macos")]
+            login_launch: AtomicBool::new(login_launch_requested(std::env::args())),
             close_to_tray: AtomicBool::new(true),
             anchor: Mutex::new((0.0, 0.0)),
             hidden_at: Mutex::new(Instant::now()),
@@ -473,6 +537,15 @@ fn main() {
         })
         .setup(|app| {
             app.manage(bridge::spawn(app.handle().clone()));
+            #[cfg(target_os = "macos")]
+            {
+                let handle = app.handle().clone();
+                app.notification().on_action(move |action| {
+                    if action.action_id() == "tap" {
+                        show_main_window(&handle, None);
+                    }
+                })?;
+            }
 
             // ponytail: the system's menu with two items (worded by the window, English until it starts); the design's
             // own menu is a panel like the quick one
@@ -532,6 +605,10 @@ fn main() {
 
             // started by Windows with "start minimized": stay in the tray
             let args: Vec<String> = std::env::args().collect();
+            #[cfg(target_os = "macos")]
+            if login_launch_requested(&args) {
+                return Ok(());
+            }
             if !offer_link(app.handle(), &args) && !args.iter().any(|a| a == "--minimized") {
                 show_main_window(app.handle(), None);
             }

@@ -1,4 +1,4 @@
-// Windows notifications, shown by the main window while it runs (in the tray too): only when something needs the
+// Desktop notifications, requested by the main window while it runs (in the tray too): only when something needs the
 // user's attention. The switches are the window's own (Settings > Notifications); the service knows nothing of them.
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -25,7 +25,7 @@ export const notifyOn = (key: NotifyKey) => get(key) !== '0';
 export const setNotify = (key: NotifyKey, on: boolean) => set(key, on ? '1' : '0');
 
 function show(key: NotifyKey, title: string, body: string) {
-  if (notifyOn('nt') && notifyOn(key)) void invoke('notify', { title, body }).catch(() => {});
+  if (notifyOn('nt') && notifyOn(key)) void invoke('notify', { title, body }).catch((error) => console.warn('Notification:', error));
 }
 
 const LOST_AFTER = 30_000;
