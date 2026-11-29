@@ -12,6 +12,7 @@ import type { DCLogic } from './dc';
 import { flagOf, PROTO } from './live';
 import { words } from './live-i18n';
 import { liveChip } from './live-settings';
+import { isMacOS } from './updates';
 
 type Selection = { collections: string[]; sites: string[]; apps?: string[] }; // apps: full paths of programs
 // a program the service has seen running, or one the rules name
@@ -84,6 +85,7 @@ export function liveRoutes(Base: typeof DCLogic): typeof DCLogic {
     lists: Lists | null = null;
     offIds: string[] = offLinks(); // lists switched off on the Lists sheet, kept as rows
     seen = new Map<string, ListInfo>(); // the last known numbers of a list, for a row that is switched off
+    readonly appsSupported = !isMacOS();
     apps: App[] = [];
     verdict: Verdict | null = null;
     asked = ''; // the name the verdict is for
@@ -119,9 +121,10 @@ export function liveRoutes(Base: typeof DCLogic): typeof DCLogic {
       if (!site) return done(null);
       rpc<Verdict>('routes.check', { site }).then(done, () => done(null));
     }
-    loadApps = () => rpc<{ apps: App[] }>('apps.list').then((x) => { this.apps = x.apps; this.forceUpdate(); }, () => {});
+    loadApps = () => this.appsSupported && rpc<{ apps: App[] }>('apps.list').then((x) => { this.apps = x.apps; this.forceUpdate(); }, () => {});
     // a program goes on or off for the mode on screen
     flipApp(path: string, on: boolean) {
+      if (!this.appsSupported) return;
       const m = this.state?.mode === 'only' ? 'only' : 'except';
       const cur: string[] = this.state?.xapps?.[m] ?? [];
       this.setState({ xapps: { ...this.state?.xapps, [m]: on ? [...new Set([...cur, path])] : cur.filter((x) => x !== path) } });
@@ -129,7 +132,7 @@ export function liveRoutes(Base: typeof DCLogic): typeof DCLogic {
     // "Add .exe": Windows' own file dialog; the program is switched on and stays in the list
     picking = false; // one file dialog at a time
     pickApp() {
-      if (this.picking) return;
+      if (!this.appsSupported || this.picking) return;
       this.picking = true;
       void invoke<string>('pick_exe').then((path) => {
         if (!path) return;
@@ -236,7 +239,7 @@ export function liveRoutes(Base: typeof DCLogic): typeof DCLogic {
       const m = state.mode === 'only' ? 'only' : 'except'; // the Ads tile of the mode on screen is the one the user flips
       const others = (this.routes?.rules?.block?.collections ?? []).filter((c) => c !== ADS);
       return {
-        direct: { collections: pick('except'), sites: sites('except'), apps: apps('except') }, vpn: { collections: pick('only'), sites: sites('only'), apps: apps('only') },
+        direct: { collections: pick('except'), sites: sites('except'), ...(this.appsSupported ? { apps: apps('except') } : {}) }, vpn: { collections: pick('only'), sites: sites('only'), ...(this.appsSupported ? { apps: apps('only') } : {}) },
         block: { collections: [...others, ...(state.sel?.[m]?.ads ? [ADS] : [])].sort(), sites: this.routes?.rules?.block?.sites ?? [] },
       };
     }
@@ -267,6 +270,7 @@ export function liveRoutes(Base: typeof DCLogic): typeof DCLogic {
     // first time a tile is on screen, and kept for the session.
     shown: string[] = [];
     paintIcons() {
+      if (!this.appsSupported) return;
       document.querySelectorAll('.grid.apps > .tile').forEach((tile, i) => {
         const path = this.shown[i], mono = tile.querySelector('.mono');
         if (!path || !mono) return;
@@ -348,6 +352,9 @@ export function liveRoutes(Base: typeof DCLogic): typeof DCLogic {
         .map((x) => ({ name: x.site, meta: line.replace(/\d+/, String(x.count)), add: () => this.addNames([x.site]) }));
       // the Apps tab: the programs the service sees (running ones first), switched for the mode on screen. The design's
       // sample tiles lend their words: "Running" / "Installed" and the way a chosen one goes.
+      v.appsUnsupported = !this.appsSupported;
+      v.showAppsUnsupported = v.isApps && v.appsUnsupported;
+      v.isApps = v.isApps && this.appsSupported;
       const sample: any[] = v.apps ?? [];
       const onTile = sample.find((a) => a.way) ?? {}, runTile = sample.find((a) => a.mcls === 'run') ?? {}, idleTile = sample.find((a) => a.mcls !== 'run') ?? {};
       const chosen = new Set<string>((this.state?.xapps?.[m] ?? []) as string[]);

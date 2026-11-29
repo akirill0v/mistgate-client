@@ -99,7 +99,7 @@
           </div>
           <div class="utabs" role="tablist" aria-label="What to route">
             <button class="{{vCls.col}}" role="tab" aria-selected="{{vOn.col}}" onClick="{{vPick.col}}"><span class="gl g-view-grid" aria-hidden="true"></span>Koleksiyonlar<span class="k">{{cnt}}</span></button>
-            <button class="{{vCls.apps}}" role="tab" aria-selected="{{vOn.apps}}" onClick="{{vPick.apps}}"><span class="gl g-app-window" aria-hidden="true"></span>Uygulamalar<span class="k">{{appCnt}}</span></button>
+            <button class="{{vCls.apps}}" role="tab" aria-selected="{{vOn.apps}}" onClick="{{vPick.apps}}"><span class="gl g-app-window" aria-hidden="true"></span>Uygulamalar<span class="k" hidden="{{appsUnsupported}}">{{appCnt}}</span></button>
             <button class="{{vCls.sites}}" role="tab" aria-selected="{{vOn.sites}}" onClick="{{vPick.sites}}"><span class="gl g-internet" aria-hidden="true"></span>Siteler<span class="k">{{siteCnt}}</span></button>
           </div>
           </sc-if>
@@ -121,6 +121,10 @@
               </button>
             </sc-for>
             </div>
+          </sc-if>
+
+          <sc-if value="{{showAppsUnsupported}}">
+            <p class="hint">Uygulama bazında bölünmüş tünelleme macOS’te desteklenmiyor.</p>
           </sc-if>
 
           <sc-if value="{{isApps}}" hint-placeholder-val="{{false}}">
