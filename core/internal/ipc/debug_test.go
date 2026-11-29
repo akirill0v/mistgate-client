@@ -81,7 +81,7 @@ func debugServer(t *testing.T) (*Server, *debugPanel, string, string, func(metho
 	http.DefaultTransport = tls.Client().Transport
 	t.Cleanup(func() { http.DefaultTransport = old })
 	dataDir := t.TempDir()
-	store, err := subs.Open(dataDir)
+	store, err := subs.OpenForTest(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}

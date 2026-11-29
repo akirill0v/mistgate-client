@@ -34,7 +34,7 @@ func TestReportCalls(t *testing.T) {
 	http.DefaultTransport = tls.Client().Transport
 	t.Cleanup(func() { http.DefaultTransport = old })
 	dataDir := t.TempDir()
-	store, err := subs.Open(dataDir)
+	store, err := subs.OpenForTest(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}

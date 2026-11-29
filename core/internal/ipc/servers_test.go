@@ -20,7 +20,7 @@ import (
 func subsServer(t *testing.T, ping PingFunc) (subs.Subscription, func(method, params string) (any, *RPCError)) {
 	t.Helper()
 	dataDir := t.TempDir()
-	store, err := subs.Open(dataDir)
+	store, err := subs.OpenForTest(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}

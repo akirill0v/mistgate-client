@@ -123,7 +123,7 @@ func TestSendAutoSendsEachFindingOnce(t *testing.T) {
 	old := http.DefaultTransport // the store's client uses it
 	http.DefaultTransport = server.Client().Transport
 	t.Cleanup(func() { http.DefaultTransport = old })
-	store, err := subs.Open(t.TempDir())
+	store, err := subs.OpenForTest(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

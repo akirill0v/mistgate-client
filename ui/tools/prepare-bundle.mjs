@@ -33,7 +33,7 @@ if (process.platform === 'win32') {
 } else if (process.platform === 'darwin') {
   // the port's local target is arm64 macOS, so the daemon is built for it even on another build host
   execFileSync('go', ['build', '-trimpath', '-ldflags', '-s -w', '-o', join(bin, 'mistgate-clientd'), './cmd/mistgate-clientd'],
-    { cwd: join(ui, '..', 'core'), stdio: 'inherit', env: { ...process.env, GOFLAGS: '-mod=mod', GOOS: 'darwin', GOARCH: 'arm64', CGO_ENABLED: '0' } });
+    { cwd: join(ui, '..', 'core'), stdio: 'inherit', env: { ...process.env, GOFLAGS: '-mod=mod', GOOS: 'darwin', GOARCH: 'arm64', CGO_ENABLED: '1' } });
 } else {
   throw new Error(`bundle parts: ${process.platform} is not a target (Windows x64 and macOS arm64 are)`);
 }

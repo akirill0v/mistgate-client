@@ -18,7 +18,3 @@ func ClaimDirectory(path string) (string, error) { return path, nil }
 
 // ClaimDirectoryForAdministrators is a Windows matter.
 func ClaimDirectoryForAdministrators(path string) (string, error) { return path, nil }
-
-func protect(data []byte) ([]byte, error) { return append([]byte(nil), data...), nil }
-
-func unprotect(data []byte) ([]byte, error) { return append([]byte(nil), data...), nil }
