@@ -68,7 +68,7 @@ func configureTunnel(ctx context.Context, name string, dns []netip.Addr, closeDe
 			return nil, err
 		}
 	}
-	// Split defaults preserve physical defaults. XNU utun disconnect detaches
+	// Capture routes preserve physical defaults. XNU utun disconnect detaches
 	// the interface; protocol detach purges routes by rt_ifp under the route
 	// lock (if_rtproto_del/if_rtdel). Never delete by prefix.
 	// https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/if_utun.c
@@ -78,7 +78,18 @@ func configureTunnel(ctx context.Context, name string, dns []netip.Addr, closeDe
 	if err != nil {
 		return nil, err
 	}
-	for _, dst := range splitDefaults {
+	// A lingering 0.0.0.0/1 or ::/1 route would intercept XNU's IP_BOUND_IF/IPV6_BOUND_IF
+	// all-zero fallback lookup and break physical-uplink egress with ENETUNREACH.
+	for _, dst := range legacyZeroHalves {
+		index, err := routeOwner(netip.MustParsePrefix(dst))
+		if err != nil {
+			return nil, err
+		}
+		if index != 0 {
+			return nil, fmt.Errorf("route %s already exists on %s", dst, conflictTarget(index))
+		}
+	}
+	for _, dst := range captureRoutes {
 		prefix := netip.MustParsePrefix(dst)
 		family := "-inet"
 		if prefix.Addr().Is6() {
@@ -92,7 +103,7 @@ func configureTunnel(ctx context.Context, name string, dns []netip.Addr, closeDe
 			return nil, err
 		}
 		if index != 0 {
-			return nil, fmt.Errorf("route %s already exists on interface %d", prefix, index)
+			return nil, fmt.Errorf("route %s already exists on %s", prefix, conflictTarget(index))
 		}
 		if err := run(context.WithoutCancel(ctx), "/sbin/route", "-n", "add", family, dst, "-interface", name); err != nil {
 			return nil, err
@@ -118,6 +129,15 @@ func configureTunnel(ctx context.Context, name string, dns []netip.Addr, closeDe
 	return cleanup, nil
 }
 
+func conflictTarget(index int) string {
+	if index > 0 {
+		if iface, err := net.InterfaceByIndex(index); err == nil {
+			return fmt.Sprintf("%s (interface %d)", iface.Name, index)
+		}
+	}
+	return fmt.Sprintf("interface %d", index)
+}
+
 func runDarwinCommand(ctx context.Context, path string, args ...string) error {
 	output, err := exec.CommandContext(ctx, path, args...).CombinedOutput()
 	if err == nil && path == "/sbin/route" && !routeAcknowledged(string(output), args[1], args[len(args)-1]) {
@@ -134,19 +154,29 @@ func routeAcknowledged(output, command, iface string) bool {
 	return !strings.Contains(line, "\n") && strings.HasPrefix(line, command+" net ") && strings.HasSuffix(line, ": gateway "+iface)
 }
 
-var splitDefaults = [...]string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"}
+// Capture all routable IPv4 (outside 0.0.0.0/8) and IPv6 (outside ::/8) without
+// matching 0.0.0.0 or ::, which XNU's IP_BOUND_IF/IPV6_BOUND_IF fallback looks up
+// masklessly to find the unscoped physical default route.
+var captureRoutes = [...]string{
+	"1.0.0.0/8", "2.0.0.0/7", "4.0.0.0/6", "8.0.0.0/5",
+	"16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/1",
+	"100::/8", "200::/7", "400::/6", "800::/5",
+	"1000::/4", "2000::/3", "4000::/2", "8000::/1",
+}
 
-// CheckTunnelRoutes checks the owned split defaults, not more-specific routes or DNS policy.
+var legacyZeroHalves = [...]string{"0.0.0.0/1", "::/1"}
+
+// CheckTunnelRoutes checks the owned capture routes, not more-specific routes or DNS policy.
 func CheckTunnelRoutes(name string) error {
 	iface, err := net.InterfaceByName(name)
 	if err != nil {
 		return err
 	}
-	return checkTunnelRoutes(iface.Index, splitRouteOwner)
+	return checkTunnelRoutes(iface.Index, cachedRouteOwner(routeTable))
 }
 
 func checkTunnelRoutes(index int, owner func(netip.Prefix) (int, error)) error {
-	for _, dst := range splitDefaults {
+	for _, dst := range captureRoutes {
 		actual, err := owner(netip.MustParsePrefix(dst))
 		if err != nil {
 			return err
@@ -158,36 +188,85 @@ func checkTunnelRoutes(index int, owner func(netip.Prefix) (int, error)) error {
 	return nil
 }
 
-func splitRouteOwner(prefix netip.Prefix) (int, error) {
+func routeOwnerFrom(fetch func(int) ([]route.Message, error), prefix netip.Prefix) (int, error) {
 	family := unix.AF_INET
 	if prefix.Addr().Is6() {
 		family = unix.AF_INET6
 	}
-	messages, err := routeTable(family)
+	messages, err := fetch(family)
 	if err != nil {
 		return 0, err
 	}
+	return exactRouteOwner(prefix, messages), nil
+}
+
+func splitRouteOwner(prefix netip.Prefix) (int, error) {
+	return routeOwnerFrom(routeTable, prefix)
+}
+
+func cachedRouteOwner(fetch func(int) ([]route.Message, error)) func(netip.Prefix) (int, error) {
+	tables := make(map[int][]route.Message, 2)
+	return func(prefix netip.Prefix) (int, error) {
+		return routeOwnerFrom(func(family int) ([]route.Message, error) {
+			if messages, ok := tables[family]; ok {
+				return messages, nil
+			}
+			messages, err := fetch(family)
+			if err != nil {
+				return nil, err
+			}
+			tables[family] = messages
+			return messages, nil
+		}, prefix)
+	}
+}
+
+func exactRouteOwner(prefix netip.Prefix, messages []route.Message) int {
+	addr := prefix.Addr()
+	mask := net.CIDRMask(prefix.Bits(), addr.BitLen())
+	owner := 0
 	for _, msg := range messages {
 		m, ok := msg.(*route.RouteMessage)
-		if !ok || m.Flags&(unix.RTF_HOST|unix.RTF_IFSCOPE) != 0 || len(m.Addrs) <= unix.RTAX_NETMASK {
+		if !ok || m.Flags&unix.RTF_IFSCOPE != 0 || len(m.Addrs) <= unix.RTAX_DST {
 			continue
 		}
-		index := m.Index
-		if m.Flags&unix.RTF_UP == 0 || m.Flags&(unix.RTF_REJECT|unix.RTF_BLACKHOLE|unix.RTF_GATEWAY) != 0 {
-			index = -1 // exact prefix is occupied but does not route directly to an interface
-		}
-		switch dst := m.Addrs[unix.RTAX_DST].(type) {
+		var dst, netmask netip.Addr
+		switch d := m.Addrs[unix.RTAX_DST].(type) {
 		case *route.Inet4Addr:
-			if mask, ok := m.Addrs[unix.RTAX_NETMASK].(*route.Inet4Addr); ok && prefix.Addr().Is4() && dst.IP == prefix.Addr().As4() && mask.IP == [4]byte{0x80} {
-				return index, nil
-			}
+			dst = netip.AddrFrom4(d.IP)
 		case *route.Inet6Addr:
-			if mask, ok := m.Addrs[unix.RTAX_NETMASK].(*route.Inet6Addr); ok && prefix.Addr().Is6() && dst.IP == prefix.Addr().As16() && mask.IP == [16]byte{0x80} {
-				return index, nil
+			dst = netip.AddrFrom16(d.IP)
+		}
+		if dst != addr {
+			continue
+		}
+		if m.Flags&unix.RTF_HOST != 0 {
+			if prefix.Bits() != addr.BitLen() {
+				continue
+			}
+		} else {
+			if len(m.Addrs) <= unix.RTAX_NETMASK {
+				continue
+			}
+			switch rmask := m.Addrs[unix.RTAX_NETMASK].(type) {
+			case *route.Inet4Addr:
+				netmask = netip.AddrFrom4(rmask.IP)
+			case *route.Inet6Addr:
+				netmask = netip.AddrFrom16(rmask.IP)
+			}
+			if !slices.Equal(netmask.AsSlice(), []byte(mask)) {
+				continue
 			}
 		}
+		if m.Flags&unix.RTF_UP == 0 || m.Flags&(unix.RTF_REJECT|unix.RTF_BLACKHOLE|unix.RTF_GATEWAY) != 0 {
+			return -1
+		}
+		if m.Index == 0 || owner != 0 {
+			return -1 // Exact prefix occupied, but no unique direct owner.
+		}
+		owner = m.Index
 	}
-	return 0, nil
+	return owner
 }
 
 func routeTable(family int) ([]route.Message, error) {

@@ -206,7 +206,10 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 		cleanup = append(cleanup, clear)
 	}
 	if err != nil {
-		return Info{}, err
+		if startup.Err() != nil {
+			return Info{}, startup.Err()
+		}
+		return Info{}, &Failure{Code: "tunnel_failed", Err: err}
 	}
 	step(report, StepVerify)
 	if _, err := bridge.probe(startup, bridge.probeTargets(p.Verify), 5*time.Second); err != nil {
@@ -441,20 +444,43 @@ func darwinPanelDoH(p profile.Profile, customDNS []netip.Addr) bool {
 	return p.Protocol != "awg" && p.PanelDoH != "" && len(customDNS) == 0
 }
 
+func resolveDarwinEndpoint(ctx context.Context, u netcfg.Uplink, host string, port int) (netip.AddrPort, error) {
+	if port <= 0 || port > 65535 {
+		return netip.AddrPort{}, errors.New("invalid endpoint port")
+	}
+	resolver := &net.Resolver{PreferGo: true, Dial: (&net.Dialer{Control: u.Control}).DialContext}
+	ip, err := resolveServerVia(ctx, resolver, host)
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	if _, err = u.Interface(ip); err != nil {
+		return netip.AddrPort{}, err
+	}
+	return netip.AddrPortFrom(ip, uint16(port)), nil
+}
+
+func resolveDarwinTTEndpoints(ctx context.Context, u netcfg.Uplink, p *profile.TrustTunnel) []netip.AddrPort {
+	var endpoints []netip.AddrPort
+	for _, address := range p.Addresses {
+		host, port, e := net.SplitHostPort(address)
+		if e != nil {
+			continue
+		}
+		number, e := strconv.Atoi(port)
+		if e != nil {
+			continue
+		}
+		addr, e := resolveDarwinEndpoint(ctx, u, host, number)
+		if e == nil {
+			endpoints = append(endpoints, addr)
+		}
+	}
+	return endpoints
+}
+
 func connectDarwin(ctx, lifetime context.Context, p profile.Profile, u netcfg.Uplink, dns []netip.Addr, mtu int) (outbound, func() error, error) {
 	endpoint := func(host string, port int) (netip.AddrPort, error) {
-		if port <= 0 || port > 65535 {
-			return netip.AddrPort{}, errors.New("invalid endpoint port")
-		}
-		resolver := &net.Resolver{PreferGo: true, Dial: (&net.Dialer{Control: u.Control}).DialContext}
-		ip, err := resolveServerVia(ctx, resolver, host)
-		if err != nil {
-			return netip.AddrPort{}, err
-		}
-		if _, err = u.Interface(ip); err != nil {
-			return netip.AddrPort{}, err
-		}
-		return netip.AddrPortFrom(ip, uint16(port)), nil
+		return resolveDarwinEndpoint(ctx, u, host, port)
 	}
 	switch p.Protocol {
 	case "hysteria2":
@@ -518,21 +544,7 @@ func connectDarwin(ctx, lifetime context.Context, p profile.Profile, u netcfg.Up
 		if p.TT == nil {
 			break
 		}
-		var endpoints []netip.AddrPort
-		for _, address := range p.TT.Addresses {
-			host, port, e := net.SplitHostPort(address)
-			if e != nil {
-				continue
-			}
-			number, e := strconv.Atoi(port)
-			if e != nil {
-				continue
-			}
-			addr, e := endpoint(host, number)
-			if e == nil {
-				endpoints = append(endpoints, addr)
-			}
-		}
+		endpoints := resolveDarwinTTEndpoints(ctx, u, p.TT)
 		if len(endpoints) == 0 {
 			return nil, nil, errors.New("no TrustTunnel endpoints")
 		}

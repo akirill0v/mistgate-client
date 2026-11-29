@@ -125,7 +125,7 @@ func TestDarwinLifecycle(t *testing.T) {
 			cancel()
 			t.Cleanup(r.Stop)
 			if mode == "setup error" {
-				if !errors.Is(err, errFake) {
+				if ErrorCode(err) != "tunnel_failed" || !errors.Is(err, errFake) {
 					t.Fatalf("start: %v", err)
 				}
 			} else if mode == "egress error" {
