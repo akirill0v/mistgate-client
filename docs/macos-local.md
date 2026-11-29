@@ -1,5 +1,7 @@
 # Local macOS build (Apple silicon)
 
+> Подробная пошаговая инструкция по сборке, установке, проверке и удалению на русском: [macos-install.ru.md](macos-install.ru.md).
+
 Use a disposable macOS arm64 machine or VM. This is an unsigned local .app,
 not a release: no Apple distribution signing, notarization, installer, signature-based
 IPC identity checks, or macOS updater. Per-app rules are unsupported; they are
