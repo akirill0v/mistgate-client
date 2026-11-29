@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows || darwin
 
 package engine
 
@@ -11,7 +11,6 @@ import (
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 	"github.com/apernet/hysteria/core/v2/client"
-	"github.com/mistgate/mistgate-client/core/internal/netcfg"
 	"github.com/mistgate/mistgate-client/core/internal/xray"
 )
 
@@ -297,7 +296,7 @@ func (f *vlessPacketFlow) Close() error {
 type directOutbound struct{}
 
 func (directOutbound) DialTCP(ctx context.Context, target netip.AddrPort) (net.Conn, error) {
-	index, err := netcfg.CachedPhysicalInterfaceIndexFor(target.Addr())
+	control, err := directSocketControl(ctx, target.Addr())
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +304,7 @@ func (directOutbound) DialTCP(ctx context.Context, target netip.AddrPort) (net.C
 	if target.Addr().Is4() {
 		network = "tcp4"
 	}
-	return (&net.Dialer{Control: netcfg.SocketControl(index)}).DialContext(ctx, network, target.String())
+	return (&net.Dialer{Control: control}).DialContext(ctx, network, target.String())
 }
 
 func (directOutbound) ListenUDP(ctx context.Context) (packetFlow, error) {
@@ -318,12 +317,12 @@ func (directOutbound) ListenUDP(ctx context.Context) (packetFlow, error) {
 // directPacketConn opens a UDP socket bound to the physical interface that reaches target, so its packets bypass the
 // tunnel as directOutbound's TCP ones do.
 func directPacketConn(ctx context.Context, target netip.AddrPort) (net.PacketConn, error) {
-	index, err := netcfg.CachedPhysicalInterfaceIndexFor(target.Addr())
+	control, err := directSocketControl(ctx, target.Addr())
 	if err != nil {
 		return nil, err
 	}
 	var listen net.ListenConfig
-	listen.Control = netcfg.SocketControl(index)
+	listen.Control = control
 	network := "udp6"
 	if target.Addr().Is4() {
 		network = "udp4"

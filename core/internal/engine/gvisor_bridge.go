@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows || darwin
 
 package engine
 
@@ -18,7 +18,6 @@ import (
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"github.com/mistgate/mistgate-client/core/internal/geo"
-	"github.com/mistgate/mistgate-client/core/internal/netcfg"
 	ttclient "github.com/mistgate/mistgate-client/core/internal/trusttunnel"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -90,7 +89,7 @@ func newGvisorBridge(parent context.Context, tunDevice tun.Device, mtu int, vpn,
 	}
 	if err := st.CreateNIC(1, link); err != nil {
 		fail()
-		return nil, errors.New("attach gVisor stack to Wintun")
+		return nil, errors.New("attach gVisor stack to tunnel")
 	}
 	if err := st.SetPromiscuousMode(1, true); err != nil {
 		fail()
@@ -130,10 +129,10 @@ func newGvisorBridge(parent context.Context, tunDevice tun.Device, mtu int, vpn,
 	st.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpForwarder.HandlePacket)
 	st.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
 
+	bridge.vpn = countedOutbound{vpn, &bridge.vpnRx, &bridge.vpnTx}
 	bridge.wg.Add(2)
 	go bridge.readTun()
 	go bridge.writeTun()
-	bridge.vpn = countedOutbound{vpn, &bridge.vpnRx, &bridge.vpnTx}
 	go bridge.checkVPN6()
 	return bridge, nil
 }
@@ -1016,21 +1015,4 @@ func (f countedFlow) ReadFrom() ([]byte, netip.AddrPort, error) {
 	payload, source, err := f.packetFlow.ReadFrom()
 	f.rx.Add(uint64(len(payload)))
 	return payload, source, err
-}
-
-var direct6 struct{ at, ok atomic.Int64 }
-
-// directIPv6 says whether this machine reaches IPv6 beside the tunnel; the routing table is asked at most once in 30 s.
-var directIPv6 = func() bool { // a variable for the tests
-	now := time.Now().Unix()
-	if now-direct6.at.Load() < 30 {
-		return direct6.ok.Load() == 1
-	}
-	var ok int64
-	if _, err := netcfg.PhysicalInterfaceIndexFor(netip.MustParseAddr("2001:4860:4860::8888")); err == nil {
-		ok = 1
-	}
-	direct6.ok.Store(ok)
-	direct6.at.Store(now)
-	return ok == 1
 }

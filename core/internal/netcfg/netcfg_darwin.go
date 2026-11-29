@@ -180,6 +180,18 @@ type uplinkFamily struct {
 // A family without a usable physical default never uses an unbound socket.
 type Uplink struct{ v4, v6 uplinkFamily }
 
+// Interface returns the physical interface name for a numeric destination.
+func (u Uplink) Interface(addr netip.Addr) (string, error) {
+	family := u.v6
+	if addr.Is4() {
+		family = u.v4
+	}
+	if !addr.IsValid() || family.index == 0 {
+		return "", fmt.Errorf("no physical uplink for destination family")
+	}
+	return family.interfaceName, nil
+}
+
 func PhysicalUplink(ctx context.Context) (Uplink, error) {
 	v4, e4 := physicalDefault(unix.AF_INET)
 	v6, e6 := physicalDefault(unix.AF_INET6)

@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows || darwin
 
 package engine
 
@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,6 +50,10 @@ type ttOutbound struct {
 }
 
 func startTT(ctx context.Context, p *profile.TrustTunnel, endpoints []netip.AddrPort) (*ttOutbound, error) {
+	return startTTScoped(ctx, ctx, p, endpoints)
+}
+
+func startTTScoped(ctx, lifetime context.Context, p *profile.TrustTunnel, endpoints []netip.AddrPort) (*ttOutbound, error) {
 	if p == nil || len(endpoints) == 0 {
 		return nil, ttclient.ErrConfig
 	}
@@ -84,12 +87,12 @@ func startTT(ctx context.Context, p *profile.TrustTunnel, endpoints []netip.Addr
 	endpoint := client.Endpoint()
 	// Keep reconnects on the endpoint whose bypass route the adapter will install.
 	config.Addresses = []string{endpoint.String()}
-	pool, err := ttclient.NewPool(ctx, client, config, 0)
+	pool, err := ttclient.NewPool(lifetime, client, config, 0)
 	if err != nil {
 		_ = client.Close()
 		return nil, err
 	}
-	out := &ttOutbound{ctx: ctx, config: config, endpoint: endpoint, pool: pool, fatalCh: make(chan struct{})}
+	out := &ttOutbound{ctx: lifetime, config: config, endpoint: endpoint, pool: pool, fatalCh: make(chan struct{})}
 	go out.reconnect()
 	go out.keepalive()
 	return out, nil
@@ -376,31 +379,3 @@ func (f ttPacketFlow) WriteTo(payload []byte, target netip.AddrPort) error {
 
 func (f ttPacketFlow) ReadFrom() ([]byte, netip.AddrPort, error) { return f.flow.ReadFrom() }
 func (f ttPacketFlow) Close() error                              { return f.flow.Close() }
-
-func resolveTTAddresses(ctx context.Context, r *Real, run *realRun, p *profile.TrustTunnel, hold bool) ([]netip.AddrPort, error) {
-	if p == nil || len(p.Addresses) == 0 {
-		return nil, ttclient.ErrConfig
-	}
-	endpoints := make([]netip.AddrPort, 0, len(p.Addresses))
-	for _, address := range p.Addresses {
-		host, portText, err := net.SplitHostPort(address)
-		if err != nil {
-			continue
-		}
-		port, err := strconv.ParseUint(portText, 10, 16)
-		if err != nil || port == 0 {
-			continue
-		}
-		ip, err := r.resolveServer(ctx, run, host, hold)
-		if err == nil {
-			endpoints = append(endpoints, netip.AddrPortFrom(ip, uint16(port)))
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-	}
-	if len(endpoints) == 0 {
-		return nil, ttclient.ErrEndpoint
-	}
-	return endpoints, nil
-}
