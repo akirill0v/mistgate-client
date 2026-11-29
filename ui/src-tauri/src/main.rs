@@ -20,8 +20,6 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, State, WindowEvent};
 use tauri::{PhysicalPosition, PhysicalSize};
 
 #[cfg(target_os = "macos")]
-use tauri_plugin_autostart::ManagerExt as _;
-#[cfg(target_os = "macos")]
 use tauri_plugin_notification::NotificationExt as _;
 
 #[cfg(target_os = "macos")]
@@ -395,12 +393,14 @@ fn show_main(app: AppHandle, screen: Option<String>) {
 
 /// Start the window at login: a LaunchAgent on macOS, the user's Run key on Windows.
 #[tauri::command]
-fn autostart(app: AppHandle, enabled: bool, minimized: bool) -> Result<(), String> {
+fn autostart(app: AppHandle, enabled: Option<bool>, minimized: Option<bool>) -> Result<bool, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let enabled = enabled.ok_or("missing launch-at-login setting")?;
+        let minimized = minimized.unwrap_or(false);
         let mut command = std::process::Command::new("reg.exe");
         if enabled {
             let value = format!("\"{}\"{}", exe.display(), if minimized { " --minimized" } else { "" });
@@ -414,26 +414,85 @@ fn autostart(app: AppHandle, enabled: bool, minimized: bool) -> Result<(), Strin
             return Err("the Run key could not be written".into());
         }
         let _ = app;
-        Ok(())
+        Ok(enabled)
     }
     #[cfg(target_os = "macos")]
     {
         let _ = minimized; // The login invocation reads this preference from the main webview.
-        let launch = app.autolaunch();
-        let is_enabled = || launch.is_enabled().map_err(|e| e.to_string());
-        if is_enabled()? != enabled {
-            (if enabled { launch.enable() } else { launch.disable() }).map_err(|e| e.to_string())?;
-            if is_enabled()? != enabled {
-                return Err("the login LaunchAgent did not change state".into());
-            }
-        }
-        Ok(())
+        let label = &app.package_info().name;
+        let path = app.path().home_dir().map_err(|e| e.to_string())?
+            .join("Library/LaunchAgents").join(format!("{label}.plist"));
+        let exe = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| e.to_string())?;
+        let exe = exe.to_str().ok_or("the executable path is not valid UTF-8")?;
+        login_agent(&path, label, &app.config().identifier, exe, enabled)
+            .map_err(|e| format!("LaunchAgent for next login: {e}"))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (app, enabled, minimized);
         Err("launch at login is not available on this system".into())
     }
+}
+
+// Update only the user's on-disk definition for the next login; do not load or stop jobs in this session.
+#[cfg(target_os = "macos")]
+fn login_agent(path: &std::path::Path, label: &str, bundle: &str, exe: &str, enabled: Option<bool>) -> Result<bool, Box<dyn std::error::Error>> {
+    use plist::Value;
+    use std::fs;
+    use std::io::ErrorKind::NotFound;
+
+    if enabled == Some(false) {
+        match fs::remove_file(path) {
+            Ok(()) => {},
+            Err(e) if e.kind() == NotFound => {},
+            Err(e) => return Err(e.into()),
+        }
+        return Ok(false);
+    }
+    let expected = Value::Dictionary([
+        ("Label", Value::String(label.into())),
+        ("AssociatedBundleIdentifiers", Value::Array(vec![Value::String(bundle.into())])),
+        ("ProgramArguments", Value::Array(vec![Value::String(exe.into()), Value::String(LOGIN_ARG.into())])),
+        ("RunAtLoad", Value::Boolean(true)),
+    ].into_iter().collect());
+    let current = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let file = fs::File::open(path)?;
+            Value::from_reader(file).is_ok_and(|value| value == expected)
+        }
+        Ok(_) => false,
+        Err(e) if e.kind() == NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if enabled == Some(true) && !current {
+        let dir = path.parent().ok_or("missing LaunchAgent directory")?;
+        fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        expected.to_writer_xml(file.as_file_mut())?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        return Ok(true);
+    }
+    Ok(current)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn login_agent_escapes_and_repairs_registration() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("LaunchAgents/Mistgate.plist");
+    let update = |exe, enabled| login_agent(&path, "Mistgate", "net.mistgate.client", exe, enabled).unwrap();
+    let exe = "/Applications/R&D <Test>.app/Contents/MacOS/mistgate";
+    assert!(!update(exe, None));
+    assert!(update(exe, Some(true)));
+    assert!(update(exe, None));
+    assert!(!update("/old/path", None));
+    std::fs::write(&path, "not a plist").unwrap();
+    assert!(!update(exe, None));
+    assert!(update(exe, Some(true)));
+    assert!(update(exe, None));
+    assert!(!update(exe, Some(false)));
+    assert!(!path.exists());
 }
 
 /// A "mistgate://add?url=<subscription link>" link, as a subscription page's "add to the app" button gives it: the
@@ -521,11 +580,7 @@ fn main() {
     #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(target_os = "macos")]
-    let builder = builder
-        .plugin(tauri_plugin_autostart::Builder::new()
-            .macos_launcher(tauri_plugin_autostart::MacosLauncher::LaunchAgent)
-            .arg(LOGIN_ARG).build())
-        .plugin(tauri_plugin_notification::init());
+    let builder = builder.plugin(tauri_plugin_notification::init());
     builder
         .manage(Shell {
             #[cfg(target_os = "macos")]

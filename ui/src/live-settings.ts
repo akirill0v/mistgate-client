@@ -129,12 +129,15 @@ const mb = (bytes: number) => (bytes / 2 ** 20).toFixed(1);
 export function liveSettings(Base: typeof DCLogic): typeof DCLogic {
   return class LiveSettings extends (liveChip(Base) as any) {
     subs: Sub[] = [];
+    loginBusy = false;
+    setLoginState = (auto: boolean) => this.setState((old: any) => ({ on: { ...old?.on, auto } }));
     proxy: Proxy | null = null;
     loadProxy = () => rpc<Proxy>('proxy.get').then((p) => { this.proxy = p; this.setState({ px: !p.on ? 'off' : p.lan ? 'lan' : 'on' }); }, () => {});
     // the proxy starts and stops a moment after the setting changes: ask again once it has
     setProxy(patch: object) { void rpc('settings.set', patch).then(this.loadProxy).then(() => setTimeout(this.loadProxy, 700), () => {}); }
     mounted() {
       void this.loadProxy();
+      if (isMacOS()) void invoke<boolean>('autostart').then(this.setLoginState, (error) => console.error('Could not read next-login configuration:', error));
       const subs = (list: Sub[]) => { this.subs = list; this.forceUpdate(); };
       this.off.push(listen<{ subs: Sub[] }>('mg://subs', (e) => subs(e.payload.subs)));
       rpc<{ subs: Sub[] }>('subs.list').then((r) => subs(r.subs), () => {});
@@ -243,7 +246,7 @@ export function liveSettings(Base: typeof DCLogic): typeof DCLogic {
     apply(s: Settings) {
       this.setState((old: any) => ({
         ks: s.kill_switch, ksAsk: false, pr: PR_BACK[s.protocol] ?? 'auto',
-        on: Object.assign({}, old?.on, { lan: s.lan, game: s.game, auto: s.autoconnect, wl: !!s.whitelist_auto, min: shellPrefs().min, tray: shellPrefs().tray,
+        on: Object.assign({}, old?.on, { lan: s.lan, game: s.game, ...(!isMacOS() && { auto: s.autoconnect }), wl: !!s.whitelist_auto, min: shellPrefs().min, tray: shellPrefs().tray,
           nt: notifyOn('nt'), n0: notifyOn('n0'), n1: notifyOn('n1'), n2: notifyOn('n2'), n3: notifyOn('n3'), n4: notifyOn('n4') }),
       }));
     }
@@ -270,16 +273,28 @@ export function liveSettings(Base: typeof DCLogic): typeof DCLogic {
       v.tg.auto = async () => {
         const next = !on.auto;
         if (isMacOS()) {
+          if (this.loginBusy) return;
+          this.loginBusy = true;
           try {
-            await invoke('autostart', { enabled: next, minimized: shell.min });
+            const previous = await invoke<boolean>('autostart');
+            this.setLoginState(previous);
+            const enabled = !previous;
+            const settings = await rpc<Settings>('settings.get');
+            this.apply(await rpc<Settings>('settings.set', { autoconnect: enabled }));
+            try {
+              this.setLoginState(await invoke<boolean>('autostart', { enabled }));
+            } catch (error) {
+              try {
+                this.apply(await rpc<Settings>('settings.set', { autoconnect: settings.autoconnect }));
+              } catch (rollbackError) {
+                throw new Error(`Launch at login was not changed for the next login: ${error}. The service setting could not be restored: ${rollbackError}`);
+              }
+              throw error;
+            }
           } catch (error) {
             window.alert(String(error));
-            return;
-          }
-          try {
-            this.apply(await rpc<Settings>('settings.set', { autoconnect: next }));
-          } catch (error) {
-            window.alert(`Launch at login is ${next ? 'enabled' : 'disabled'}, but the service setting could not be saved: ${error}`);
+          } finally {
+            this.loginBusy = false;
           }
         } else {
           pref.set('auto', next ? '1' : '0');
