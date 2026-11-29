@@ -1,3 +1,5 @@
+//go:build windows
+
 /* SPDX-License-Identifier: MIT
  *
  * Mistgate's addition to the WireGuard for Windows firewall package (see README.md here).

@@ -58,3 +58,4 @@ func (*Real) Measure(context.Context, []string) (map[string]time.Duration, []str
 
 func (*Real) DialVPN(context.Context, string, uint16) (net.Conn, error) { return nil, ErrNoTunnel }
 func (*Real) HomeAddr() string                                          { return "" }
+func (*Real) RoutePath(settings.Settings, Target, string) string        { return "" }

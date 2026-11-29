@@ -1034,8 +1034,3 @@ var directIPv6 = func() bool { // a variable for the tests
 	direct6.at.Store(now)
 	return ok == 1
 }
-
-func directAddressAllowed(address netip.Addr) bool {
-	return address.IsValid() && !address.IsPrivate() && !address.IsLoopback() && !address.IsLinkLocalUnicast() &&
-		!address.IsLinkLocalMulticast() && !address.IsMulticast() && !address.IsUnspecified()
-}
