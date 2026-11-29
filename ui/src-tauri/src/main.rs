@@ -461,7 +461,7 @@ fn login_agent(path: &std::path::Path, label: &str, bundle: &str, exe: &str, ena
             }) => "stale",
             Ok(_) => "foreign",
             Err(error) if error.is_io() => return Err(error.into()),
-            Err(_) => "stale", // Explicit recovery for the reserved legacy file with malformed XML.
+            Err(_) => "foreign", // An unparseable file does not establish ownership.
         },
         Ok(_) => "foreign",
         Err(e) if e.kind() == NotFound => "absent",
@@ -505,10 +505,15 @@ fn login_agent_escapes_and_repairs_registration() {
     assert_eq!(update(exe, None), "stale");
     assert_eq!(update(exe, Some(false)), "absent");
     assert!(!path.exists());
-    std::fs::write(&path, "not a plist").unwrap();
-    assert_eq!(update(exe, None), "stale");
+    let malformed = b"not a plist\n";
+    std::fs::write(&path, malformed).unwrap();
+    assert_eq!(update(exe, None), "foreign");
+    for enabled in [true, false] {
+        assert!(login_agent(&path, "Mistgate", "net.mistgate.client", exe, Some(enabled)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), malformed);
+    }
+    std::fs::remove_file(&path).unwrap();
     assert_eq!(update(exe, Some(true)), "current");
-    assert_eq!(update(exe, None), "current");
     let mut foreign = plist::Value::from_file(&path).unwrap();
     foreign.as_dictionary_mut().unwrap().insert(
         "AssociatedBundleIdentifiers".into(), plist::Value::Array(vec![plist::Value::String("net.other.client".into())]),
