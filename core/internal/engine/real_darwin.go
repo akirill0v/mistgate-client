@@ -196,7 +196,7 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 	if r.geo != nil {
 		track = r.geo.Failures()
 	}
-	bridge, err := newGvisorBridge(scopedLife, packetTun, mtu, out, directOutbound{}, shouldDirect, hasSites, track, names, nil, doh, supports)
+	bridge, err := newGvisorBridge(scopedLife, packetTun, mtu, out, directOutbound{}, shouldDirect, hasSites, track, names, nil, doh, bridgePolicy{directFamily: supports, flowBlocks: r.darwinFlowBlocks})
 	if err != nil {
 		return Info{}, err
 	}

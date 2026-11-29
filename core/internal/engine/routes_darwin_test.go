@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"golang.org/x/net/dns/dnsmessage"
 	"net"
@@ -26,6 +27,35 @@ func TestDarwinPanelDoHPolicy(t *testing.T) {
 		p.PanelDoH = ""
 		if darwinPanelDoH(p, nil) {
 			t.Errorf("%s enabled an absent resolver", protocol)
+		}
+	}
+}
+
+func TestDarwinFlowBlockingDoesNotChangeDNSPolicy(t *testing.T) {
+	conf := settings.Settings{RouteMode: "all"}
+	r := NewReal(nil, func() settings.Settings { return conf }, nil)
+	b := gvisorBridge{names: func(string) (bool, netip.AddrPort) { return true, netip.AddrPort{} }, flowBlocks: r.darwinFlowBlocks}
+	query := dnsQuery(t, 1, "ads.example.org", dnsmessage.TypeA, dnsmessage.ClassINET)
+	_, end, _ := dnsQuestion(query)
+	want := blockedAnswer(bytes.Clone(query), end)
+	for _, mode := range []string{"all", "smart", "selected"} {
+		conf.RouteMode = mode
+		if got := b.blocksFlowName("ads.example.org"); got != (mode != "all") {
+			t.Errorf("%s flow block=%t", mode, got)
+		}
+		app, local := net.Pipe()
+		done := make(chan bool, 1)
+		go func() {
+			f := udpFlow{local: local, names: b.names}
+			done <- f.dnsPacket(bytes.Clone(query))
+		}()
+		_ = app.SetReadDeadline(time.Now().Add(time.Second))
+		var reply [512]byte
+		n, err := app.Read(reply[:])
+		app.Close()
+		local.Close()
+		if !<-done || err != nil || !bytes.Equal(reply[:n], want) {
+			t.Fatalf("%s DNS block: %v", mode, err)
 		}
 	}
 }

@@ -62,6 +62,12 @@ func (r *Real) darwinRoutePolicy(p profile.Profile, supports func(netip.Addr) bo
 	return direct, hasSites, names
 }
 
+// In Everything, panel ad rules are DNS-only, even if a tracker reads the TCP hostname.
+func (r *Real) darwinFlowBlocks() bool {
+	mode := r.routeSettings().RouteMode
+	return mode == "smart" || mode == "selected"
+}
+
 func (r *Real) darwinNameRoute(conf settings.Settings, split []profile.DNSSplit, name string, supports func(netip.Addr) bool) (bool, netip.AddrPort) {
 	rules := r.geo.ActiveSiteRules()
 	region := darwinRouteRegion(conf)

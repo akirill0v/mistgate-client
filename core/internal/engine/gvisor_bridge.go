@@ -66,6 +66,7 @@ type gvisorBridge struct {
 	// addresses and IPv6 connections are refused at once, so every app uses IPv4 instead of waiting on a dead path.
 	noVPN6       atomic.Bool
 	directFamily func(netip.Addr) bool
+	flowBlocks   func() bool
 
 	mu     sync.Mutex
 	closed bool
@@ -73,7 +74,12 @@ type gvisorBridge struct {
 	wg     sync.WaitGroup
 }
 
-func newGvisorBridge(parent context.Context, tunDevice tun.Device, mtu int, vpn, direct outbound, shouldDirect func(netip.Addr, string, []string) bool, hasSiteRules func() bool, track *geo.Tracker, names func(string) (bool, netip.AddrPort), apps *appRouter, doh *dohResolver, directFamily ...func(netip.Addr) bool) (*gvisorBridge, error) {
+type bridgePolicy struct {
+	directFamily func(netip.Addr) bool
+	flowBlocks   func() bool
+}
+
+func newGvisorBridge(parent context.Context, tunDevice tun.Device, mtu int, vpn, direct outbound, shouldDirect func(netip.Addr, string, []string) bool, hasSiteRules func() bool, track *geo.Tracker, names func(string) (bool, netip.AddrPort), apps *appRouter, doh *dohResolver, policy ...bridgePolicy) (*gvisorBridge, error) {
 	if vpn == nil {
 		return nil, errors.New("VPN outbound is unavailable")
 	}
@@ -122,8 +128,8 @@ func newGvisorBridge(parent context.Context, tunDevice tun.Device, mtu int, vpn,
 		cancel:       cancel,
 		flows:        make(map[*udpFlow]struct{}),
 	}
-	if len(directFamily) > 0 {
-		bridge.directFamily = directFamily[0]
+	if len(policy) > 0 {
+		bridge.directFamily, bridge.flowBlocks = policy[0].directFamily, policy[0].flowBlocks
 	}
 	tcpForwarder := tcp.NewForwarder(st, 0, 1024, bridge.forwardTCP)
 	udpForwarder := udp.NewForwarder(st, func(req *udp.ForwarderRequest) bool {
@@ -327,11 +333,9 @@ func (b *gvisorBridge) forwardTCP(req *tcp.ForwarderRequest) {
 		if target.Port() == 443 || target.Port() == 80 {
 			name, sniffed = sniffTCPName(local, target.Port())
 		}
-		if name != "" && b.names != nil {
-			if block, _ := b.names(name); block {
-				_ = local.Close()
-				return
-			}
+		if b.blocksFlowName(name) {
+			_ = local.Close()
+			return
 		}
 		watching = watching && name != ""
 		var err error
@@ -386,6 +390,14 @@ func (b *gvisorBridge) forwardTCP(req *tcp.ForwarderRequest) {
 		_ = local.Close()
 		_ = remote.Close()
 	}
+}
+
+func (b *gvisorBridge) blocksFlowName(name string) bool {
+	if name == "" || b.names == nil || b.flowBlocks != nil && !b.flowBlocks() {
+		return false
+	}
+	block, _ := b.names(name)
+	return block
 }
 
 // readsName says whether a TCP flow is accepted first and read for its name before it is dialed, and whether the
