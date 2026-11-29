@@ -21,7 +21,7 @@ static int publishDNS(SCDynamicStoreRef store, CFStringRef key, CFArrayRef serve
     CFNumberRef order = CFNumberCreate(NULL, kCFNumberIntType, &priority);
     const void *orders[] = {order};
     CFArrayRef orderList = CFArrayCreate(NULL, orders, 1, &kCFTypeArrayCallBacks);
-    const void *values[] = {servers, domains, orderList, kCFBooleanTrue};
+    const void *values[] = {servers, domains, orderList, order};
     CFDictionaryRef dns = CFDictionaryCreate(NULL, keys, values, 4,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     int status = SCDynamicStoreAddTemporaryValue(store, key, dns) ? 0 : SCError();

@@ -25,10 +25,10 @@ func ConfigureTunnel(ctx context.Context, name string, dns []netip.Addr) (func()
 	if !dnsSupported {
 		return nil, errors.New("Darwin supplemental DNS requires cgo")
 	}
-	return configureTunnel(ctx, name, dns, runDarwinCommand, setTunnelDNS)
+	return configureTunnel(ctx, name, dns, runDarwinCommand, splitRouteOwner, net.InterfaceByName, setTunnelDNS)
 }
 
-func configureTunnel(ctx context.Context, name string, dns []netip.Addr, run func(context.Context, string, ...string) error, setDNS func(context.Context, string, []netip.Addr) (func() error, error)) (func() error, error) {
+func configureTunnel(ctx context.Context, name string, dns []netip.Addr, run func(context.Context, string, ...string) error, routeOwner func(netip.Prefix) (int, error), getInterface func(string) (*net.Interface, error), setDNS func(context.Context, string, []netip.Addr) (func() error, error)) (func() error, error) {
 	unit, err := strconv.ParseUint(strings.TrimPrefix(name, "utun"), 10, 32)
 	if err != nil || name != fmt.Sprintf("utun%d", unit) {
 		return nil, errors.New("invalid utun name")
@@ -86,21 +86,55 @@ func configureTunnel(ctx context.Context, name string, dns []netip.Addr, run fun
 		})
 	}
 	// Split defaults take precedence without replacing the physical defaults.
+	iface, err := getInterface(name)
+	if err != nil {
+		return fail(err)
+	}
 	for _, dst := range []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"} {
+		prefix := netip.MustParsePrefix(dst)
 		family := "-inet"
-		if strings.Contains(dst, ":") {
+		if prefix.Addr().Is6() {
 			family = "-inet6"
 		}
-		args := []string{family, dst, "-interface", name}
+		change := func(ctx context.Context, command string) error {
+			return run(ctx, "/sbin/route", "-n", command, family, dst, "-interface", name)
+		}
 		if err := ctx.Err(); err != nil {
 			return fail(err)
 		}
-		if err := run(context.WithoutCancel(ctx), "/sbin/route", append([]string{"-n", "add"}, args...)...); err != nil {
+		index, err := routeOwner(prefix)
+		if err != nil {
 			return fail(err)
 		}
+		if index != 0 {
+			return fail(fmt.Errorf("route %s already exists on interface %d", prefix, index))
+		}
+		// Record a guarded rollback before dispatch: an error may still leave an
+		// owned route, but rollback will not touch a prefix on another interface.
 		undo = append(undo, func(ctx context.Context) error {
-			return run(ctx, "/sbin/route", append([]string{"-n", "delete"}, args...)...)
+			index, err := routeOwner(prefix)
+			if err != nil || index != iface.Index {
+				return err
+			}
+			if err := change(ctx, "delete"); err != nil {
+				return err
+			}
+			index, err = routeOwner(prefix)
+			if err == nil && index == iface.Index {
+				err = fmt.Errorf("route %s remains on %s", prefix, name)
+			}
+			return err
 		})
+		if err := change(context.WithoutCancel(ctx), "add"); err != nil {
+			return fail(err)
+		}
+		index, err = routeOwner(prefix)
+		if err != nil {
+			return fail(err)
+		}
+		if index != iface.Index {
+			return fail(fmt.Errorf("route %s not installed on %s", prefix, name))
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return fail(err)
@@ -118,10 +152,54 @@ func configureTunnel(ctx context.Context, name string, dns []netip.Addr, run fun
 
 func runDarwinCommand(ctx context.Context, path string, args ...string) error {
 	output, err := exec.CommandContext(ctx, path, args...).CombinedOutput()
+	if err == nil && path == "/sbin/route" && !routeAcknowledged(string(output), args[1], args[len(args)-1]) {
+		err = errors.New("routing socket did not acknowledge change")
+	}
 	if err != nil {
 		return fmt.Errorf("%s %s: %w: %s", path, strings.Join(args, " "), err, strings.TrimSpace(string(output)))
 	}
 	return nil
+}
+
+func routeAcknowledged(output, command, iface string) bool {
+	line := strings.TrimSpace(output)
+	return !strings.Contains(line, "\n") && strings.HasPrefix(line, command+" net ") && strings.HasSuffix(line, ": gateway "+iface)
+}
+
+func splitRouteOwner(prefix netip.Prefix) (int, error) {
+	family := unix.AF_INET
+	if prefix.Addr().Is6() {
+		family = unix.AF_INET6
+	}
+	messages, err := routeTable(family)
+	if err != nil {
+		return 0, err
+	}
+	for _, msg := range messages {
+		m, ok := msg.(*route.RouteMessage)
+		if !ok || m.Flags&(unix.RTF_HOST|unix.RTF_IFSCOPE) != 0 || len(m.Addrs) <= unix.RTAX_NETMASK {
+			continue
+		}
+		switch dst := m.Addrs[unix.RTAX_DST].(type) {
+		case *route.Inet4Addr:
+			if mask, ok := m.Addrs[unix.RTAX_NETMASK].(*route.Inet4Addr); ok && prefix.Addr().Is4() && dst.IP == prefix.Addr().As4() && mask.IP == [4]byte{0x80} {
+				return m.Index, nil
+			}
+		case *route.Inet6Addr:
+			if mask, ok := m.Addrs[unix.RTAX_NETMASK].(*route.Inet6Addr); ok && prefix.Addr().Is6() && dst.IP == prefix.Addr().As16() && mask.IP == [16]byte{0x80} {
+				return m.Index, nil
+			}
+		}
+	}
+	return 0, nil
+}
+
+func routeTable(family int) ([]route.Message, error) {
+	rib, err := route.FetchRIB(family, route.RIBTypeRoute, 0)
+	if err != nil {
+		return nil, err
+	}
+	return route.ParseRIB(route.RIBTypeRoute, rib)
 }
 
 type uplinkFamily struct {
@@ -147,11 +225,7 @@ func PhysicalUplink(ctx context.Context) (Uplink, error) {
 }
 
 func physicalDefault(family int) (uplinkFamily, error) {
-	rib, err := route.FetchRIB(family, route.RIBTypeRoute, 0)
-	if err != nil {
-		return uplinkFamily{}, err
-	}
-	messages, err := route.ParseRIB(route.RIBTypeRoute, rib)
+	messages, err := routeTable(family)
 	if err != nil {
 		return uplinkFamily{}, err
 	}
