@@ -80,8 +80,12 @@ func NewReal(load func() ([]profile.Profile, error), configured func() settings.
 	return &Real{load: load, settings: configured, geo: geoStore, changed: make(chan struct{}, 1), ops: darwinOps{netcfg.PhysicalUplink, connectDarwin, openPacketUTun, netcfg.ConfigureTunnel, netcfg.CheckTunnelRoutes}}
 }
 func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (info Info, err error) {
-	if target.Hold {
-		return Info{}, failure("tunnel_failed", "macOS network hold is unavailable")
+	configured := settings.Settings{KillSwitch: "off"}
+	if r.settings != nil {
+		configured = r.settings()
+	}
+	if target.Hold || configured.KillSwitch != "off" {
+		return Info{}, failure("kill_switch_unsupported", "macOS kill switch is not available; no protection was applied")
 	}
 	r.mu.Lock()
 	if r.run != nil {
@@ -128,7 +132,6 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 	if err != nil {
 		return Info{}, err
 	}
-	configured := r.settings()
 	if configured.RouteMode != "" && configured.RouteMode != "all" {
 		return Info{}, failure("tunnel_failed", "selected routing mode is not yet supported on macOS")
 	}

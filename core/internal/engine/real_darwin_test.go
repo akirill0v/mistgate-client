@@ -51,12 +51,26 @@ func (o darwinFakeOutbound) DialTCP(_ context.Context, target netip.AddrPort) (n
 }
 func (darwinFakeOutbound) ListenUDP(context.Context) (packetFlow, error) { return nil, net.ErrClosed }
 
+func TestDarwinRefusesUnsupportedKillSwitch(t *testing.T) {
+	for _, test := range []struct {
+		mode string
+		hold bool
+	}{{"while", false}, {"always", false}, {"off", true}} {
+		r := NewReal(func() ([]profile.Profile, error) { t.Fatal("protected start accessed profiles"); return nil, nil }, func() settings.Settings { return settings.Settings{KillSwitch: test.mode} }, nil)
+		r.ops = darwinOps{} // any tunnel or networking work is a test failure
+		_, err := r.Start(context.Background(), Target{Hold: test.hold}, func(Step) { t.Fatal("protected start reported progress") })
+		if ErrorCode(err) != "kill_switch_unsupported" || r.Hold() || r.run != nil {
+			t.Errorf("mode %q, hold %t: %v", test.mode, test.hold, err)
+		}
+	}
+}
+
 func TestDarwinLifecycle(t *testing.T) {
 	for _, mode := range []string{"disconnect", "setup error", "egress error", "uplink loss", "route loss", "read error", "write error"} {
 		t.Run(mode, func(t *testing.T) {
 			r := NewReal(func() ([]profile.Profile, error) {
 				return []profile.Profile{{ID: "fake", Name: "fake", Protocol: "hysteria2", Verify: "192.0.2.5:8443"}}, nil
-			}, func() settings.Settings { return settings.Settings{RouteMode: "all"} }, nil)
+			}, func() settings.Settings { return settings.Settings{RouteMode: "all", KillSwitch: "off"} }, nil)
 			var offline, routeLost atomic.Bool
 			routeTick := make(chan struct{}, 2)
 			readFail := make(chan struct{})
