@@ -3,10 +3,8 @@ package netcfg
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
-	"reflect"
 	"slices"
 	"testing"
 )
@@ -28,48 +26,6 @@ func TestRouteAcknowledgement(t *testing.T) {
 	}
 }
 
-func TestRouteConflictAndDeleteRetry(t *testing.T) {
-	for _, replace := range []bool{false, true} {
-		first, second := netip.MustParsePrefix("0.0.0.0/1"), netip.MustParsePrefix("128.0.0.0/1")
-		owners := map[netip.Prefix]int{second: 7}
-		failed := errors.New("failed to delete owned route")
-		deletes := 0
-		run := func(_ context.Context, path string, args ...string) error {
-			if path != "/sbin/route" {
-				return nil
-			}
-			prefix := netip.MustParsePrefix(args[3])
-			if prefix != first {
-				t.Fatalf("touched pre-existing route: %s", prefix)
-			}
-			if args[1] == "add" {
-				owners[prefix] = 42
-				return nil
-			}
-			deletes++
-			if deletes == 1 {
-				return failed
-			}
-			delete(owners, prefix)
-			return nil
-		}
-		dns := []netip.Addr{netip.MustParseAddr("1.1.1.1")}
-		cleanup, err := configureTunnel(context.Background(), "utun42", dns, run, func(p netip.Prefix) (int, error) { return owners[p], nil }, fakeUtun, nil)
-		if cleanup == nil || !errors.Is(err, failed) {
-			t.Fatal(err)
-		}
-		if replace {
-			owners[first] = 17
-		}
-		if err := cleanup(); err != nil {
-			t.Fatal(err)
-		}
-		if owners[second] != 7 || (replace && (owners[first] != 17 || deletes != 1)) || (!replace && (owners[first] != 0 || deletes != 2)) {
-			t.Fatalf("cleanup touched foreign route or failed to retry: %v (deletes %d)", owners, deletes)
-		}
-	}
-}
-
 func TestUplinkFailsClosedOnMissingFamily(t *testing.T) {
 	u := Uplink{v4: uplinkFamily{index: 1}}
 	for _, network := range []string{"tcp6", "udp6", "udp"} {
@@ -81,83 +37,94 @@ func TestUplinkFailsClosedOnMissingFamily(t *testing.T) {
 
 func TestTunnelTransaction(t *testing.T) {
 	dns := []netip.Addr{netip.MustParseAddr("1.1.1.1")}
-	for _, failAt := range []int{0, 1, 4, 7} {
-		t.Run(fmt.Sprint(failAt), func(t *testing.T) {
+	for _, scenario := range []string{"success", "invalid", "alias", "conflict", "DNS", "cancel"} {
+		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			var added, removed []string
-			count := 0
+			foreign := netip.MustParsePrefix("128.0.0.0/1")
 			owners := map[netip.Prefix]int{}
-			fail := errors.New("injected failure")
-			record := func(ctx context.Context, add bool, resource string) error {
-				if add {
-					count++
-					if count == failAt {
-						cancel()
-						return fail
-					}
-					added = append(added, resource)
-				} else {
-					if ctx.Err() != nil {
-						t.Error("cleanup inherited canceled setup context")
-					}
-					removed = append(removed, resource)
-				}
-				return nil
+			if scenario == "conflict" {
+				owners[foreign] = 7
 			}
-			run := func(ctx context.Context, path string, args ...string) error {
-				add := args[1] == "add" || args[len(args)-1] == "alias"
-				if path == "/sbin/route" {
-					if err := record(ctx, add, args[3]+"@"+args[5]); err != nil {
-						return err
-					}
-					prefix := netip.MustParsePrefix(args[3])
-					if add {
-						owners[prefix] = 42
-					} else {
-						delete(owners, prefix)
+			fail := errors.New("injected setup failure")
+			closeErr := errors.New("injected close error")
+			var cleanupOrder []string
+			run := func(_ context.Context, path string, args ...string) error {
+				if path == "/sbin/ifconfig" && args[len(args)-1] == "alias" {
+					if scenario == "alias" {
+						return fail
 					}
 					return nil
 				}
-				return record(ctx, add, args[2]+"@"+args[0])
-			}
-			setDNS := func(ctx context.Context, name string, got []netip.Addr) (func() error, error) {
-				if !reflect.DeepEqual(got, dns) || name != "utun42" {
-					t.Fatal(name, got)
+				if path != "/sbin/route" || args[1] != "add" {
+					t.Fatalf("unexpected command %s %v", path, args)
 				}
-				if err := record(ctx, true, "DNS"); err != nil {
-					return nil, err
+				prefix := netip.MustParsePrefix(args[3])
+				if owners[prefix] != 0 {
+					t.Fatalf("touched existing route %s", prefix)
 				}
-				return func() error { return record(context.Background(), false, "DNS") }, nil
+				owners[prefix] = 42
+				return nil
 			}
-			undo, err := configureTunnel(ctx, "utun42", dns, run, func(p netip.Prefix) (int, error) { return owners[p], nil }, fakeUtun, setDNS)
-			if failAt != 0 {
-				if !errors.Is(err, fail) {
-					t.Fatal(err)
+			closeDevice := func() error {
+				cleanupOrder = append(cleanupOrder, "close")
+				for prefix, owner := range owners {
+					if owner == 42 {
+						delete(owners, prefix)
+					}
+				}
+				return closeErr
+			}
+			setDNS := func(_ context.Context, name string, got []netip.Addr) (func() error, error) {
+				if !slices.Equal(got, dns) || name != "utun42" || len(owners) != 4 {
+					t.Fatal(name, got, owners)
+				}
+				if scenario == "DNS" {
+					return nil, fail
+				}
+				if scenario == "cancel" {
+					cancel()
+				}
+				return func() error { cleanupOrder = append(cleanupOrder, "DNS"); return nil }, nil
+			}
+			name := "utun42"
+			if scenario == "invalid" {
+				name = "en0"
+			}
+			cleanup, err := configureTunnel(ctx, name, dns, closeDevice, run, func(p netip.Prefix) (int, error) { return owners[p], nil }, fakeUtun, setDNS)
+			if scenario == "success" {
+				if err != nil || cleanup == nil || len(cleanupOrder) != 0 {
+					t.Fatal(err, cleanupOrder)
+				}
+				if !errors.Is(cleanup(), closeErr) || !errors.Is(cleanup(), closeErr) {
+					t.Fatal("missing close error")
 				}
 			} else {
-				if err != nil {
+				if cleanup != nil || !errors.Is(err, closeErr) {
 					t.Fatal(err)
 				}
-				cancel()
-				if err := undo(); err != nil {
+				if (scenario == "alias" || scenario == "DNS") && !errors.Is(err, fail) {
 					t.Fatal(err)
 				}
-				if err := undo(); err != nil {
+				if scenario == "cancel" && !errors.Is(err, context.Canceled) {
 					t.Fatal(err)
 				}
 			}
-			want := 7
-			if failAt != 0 {
-				want = failAt - 1
+			want := []string{"close"}
+			if scenario == "success" || scenario == "cancel" {
+				want = []string{"DNS", "close"}
 			}
-			expected := []string{"198.18.0.1@utun42", "fd3d:6d69:7374::1@utun42", "0.0.0.0/1@utun42", "128.0.0.0/1@utun42", "::/1@utun42", "8000::/1@utun42", "DNS"}
-			if !slices.Equal(added, expected[:want]) {
-				t.Fatalf("added %v", added)
+			if !slices.Equal(cleanupOrder, want) {
+				t.Fatal(cleanupOrder)
 			}
-			slices.Reverse(added)
-			if !slices.Equal(added, removed) {
-				t.Fatalf("added %v removed %v want %d", added, removed, want)
+			if scenario == "conflict" {
+				if owners[foreign] != 7 {
+					t.Fatal(owners)
+				}
+				delete(owners, foreign)
+			}
+			if len(owners) != 0 {
+				t.Fatal(owners)
 			}
 		})
 	}

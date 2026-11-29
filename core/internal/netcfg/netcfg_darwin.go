@@ -12,23 +12,35 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
 )
 
-// ConfigureTunnel sets up a new, exclusively owned utun. Keep the device open
-// until cleanup returns. A non-nil cleanup may also accompany a setup error
-// if rollback failed; callers can retry it before closing the device.
-func ConfigureTunnel(ctx context.Context, name string, dns []netip.Addr) (func() error, error) {
+// ConfigureTunnel takes ownership of an exclusive utun. On setup failure it
+// closes the device before returning. On success call cleanup to clear DNS
+// before closing the device; do not close the device independently.
+func ConfigureTunnel(ctx context.Context, name string, dns []netip.Addr, closeDevice func() error) (func() error, error) {
 	if !dnsSupported {
-		return nil, errors.New("Darwin supplemental DNS requires cgo")
+		return nil, errors.Join(errors.New("Darwin supplemental DNS requires cgo"), closeDevice())
 	}
-	return configureTunnel(ctx, name, dns, runDarwinCommand, splitRouteOwner, net.InterfaceByName, setTunnelDNS)
+	return configureTunnel(ctx, name, dns, closeDevice, runDarwinCommand, splitRouteOwner, net.InterfaceByName, setTunnelDNS)
 }
 
-func configureTunnel(ctx context.Context, name string, dns []netip.Addr, run func(context.Context, string, ...string) error, routeOwner func(netip.Prefix) (int, error), getInterface func(string) (*net.Interface, error), setDNS func(context.Context, string, []netip.Addr) (func() error, error)) (func() error, error) {
+func configureTunnel(ctx context.Context, name string, dns []netip.Addr, closeDevice func() error, run func(context.Context, string, ...string) error, routeOwner func(netip.Prefix) (int, error), getInterface func(string) (*net.Interface, error), setDNS func(context.Context, string, []netip.Addr) (func() error, error)) (_ func() error, err error) {
+	var clearDNS func() error
+	cleanup := sync.OnceValue(func() error {
+		var err error
+		if clearDNS != nil {
+			err = clearDNS()
+		}
+		return errors.Join(err, closeDevice())
+	})
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, cleanup())
+		}
+	}()
 	unit, err := strconv.ParseUint(strings.TrimPrefix(name, "utun"), 10, 32)
 	if err != nil || name != fmt.Sprintf("utun%d", unit) {
 		return nil, errors.New("invalid utun name")
@@ -41,32 +53,6 @@ func configureTunnel(ctx context.Context, name string, dns []netip.Addr, run fun
 			return nil, fmt.Errorf("invalid tunnel DNS address: %s", addr)
 		}
 	}
-	var undo []func(context.Context) error
-	var mu sync.Mutex
-	cleanup := func() error {
-		mu.Lock()
-		defer mu.Unlock()
-		var err error
-		for i := len(undo) - 1; i >= 0; i-- {
-			if undo[i] == nil {
-				continue
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			e := undo[i](ctx)
-			cancel()
-			if e == nil {
-				undo[i] = nil
-			}
-			err = errors.Join(err, e)
-		}
-		return err
-	}
-	fail := func(err error) (func() error, error) {
-		if rollback := cleanup(); rollback != nil {
-			return cleanup, errors.Join(err, rollback)
-		}
-		return nil, err
-	}
 	// Give Darwin a source address in each family; gVisor impersonates remote
 	// addresses and does not need to own these addresses in its own stack.
 	for _, args := range [][]string{
@@ -76,19 +62,21 @@ func configureTunnel(ctx context.Context, name string, dns []netip.Addr, run fun
 		// Once dispatched, let each mutation report its outcome even if setup is
 		// canceled, so cancellation can't lose ownership of a partially added route.
 		if err := ctx.Err(); err != nil {
-			return fail(err)
+			return nil, err
 		}
 		if err := run(context.WithoutCancel(ctx), "/sbin/ifconfig", append(slices.Clone(args), "alias")...); err != nil {
-			return fail(err)
+			return nil, err
 		}
-		undo = append(undo, func(ctx context.Context) error {
-			return run(ctx, "/sbin/ifconfig", args[0], args[1], args[2], "-alias")
-		})
 	}
-	// Split defaults take precedence without replacing the physical defaults.
+	// Split defaults preserve physical defaults. XNU utun disconnect detaches
+	// the interface; protocol detach purges routes by rt_ifp under the route
+	// lock (if_rtproto_del/if_rtdel). Never delete by prefix.
+	// https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/if_utun.c
+	// https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/dlil_subr.c
+	// https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/if.c
 	iface, err := getInterface(name)
 	if err != nil {
-		return fail(err)
+		return nil, err
 	}
 	for _, dst := range []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"} {
 		prefix := netip.MustParsePrefix(dst)
@@ -96,56 +84,36 @@ func configureTunnel(ctx context.Context, name string, dns []netip.Addr, run fun
 		if prefix.Addr().Is6() {
 			family = "-inet6"
 		}
-		change := func(ctx context.Context, command string) error {
-			return run(ctx, "/sbin/route", "-n", command, family, dst, "-interface", name)
-		}
 		if err := ctx.Err(); err != nil {
-			return fail(err)
+			return nil, err
 		}
 		index, err := routeOwner(prefix)
 		if err != nil {
-			return fail(err)
+			return nil, err
 		}
 		if index != 0 {
-			return fail(fmt.Errorf("route %s already exists on interface %d", prefix, index))
+			return nil, fmt.Errorf("route %s already exists on interface %d", prefix, index)
 		}
-		// Record a guarded rollback before dispatch: an error may still leave an
-		// owned route, but rollback will not touch a prefix on another interface.
-		undo = append(undo, func(ctx context.Context) error {
-			index, err := routeOwner(prefix)
-			if err != nil || index != iface.Index {
-				return err
-			}
-			if err := change(ctx, "delete"); err != nil {
-				return err
-			}
-			index, err = routeOwner(prefix)
-			if err == nil && index == iface.Index {
-				err = fmt.Errorf("route %s remains on %s", prefix, name)
-			}
-			return err
-		})
-		if err := change(context.WithoutCancel(ctx), "add"); err != nil {
-			return fail(err)
+		if err := run(context.WithoutCancel(ctx), "/sbin/route", "-n", "add", family, dst, "-interface", name); err != nil {
+			return nil, err
 		}
 		index, err = routeOwner(prefix)
 		if err != nil {
-			return fail(err)
+			return nil, err
 		}
 		if index != iface.Index {
-			return fail(fmt.Errorf("route %s not installed on %s", prefix, name))
+			return nil, fmt.Errorf("route %s not installed on %s", prefix, name)
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return fail(err)
+		return nil, err
 	}
-	clearDNS, err := setDNS(ctx, name, dns)
+	clearDNS, err = setDNS(ctx, name, dns)
 	if err != nil {
-		return fail(err)
+		return nil, err
 	}
-	undo = append(undo, func(context.Context) error { return clearDNS() })
 	if err := ctx.Err(); err != nil {
-		return fail(err)
+		return nil, err
 	}
 	return cleanup, nil
 }
