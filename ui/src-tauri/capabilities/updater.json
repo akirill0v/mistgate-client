@@ -1,0 +1,15 @@
+{
+  "identifier": "updater",
+  "description": "The main window asks the updater to look for a signed new version and install it. Windows only: macOS builds carry no updater (see tauri.macos.conf.json).",
+  "windows": [
+    "main",
+    "tray",
+    "setup"
+  ],
+  "platforms": [
+    "windows"
+  ],
+  "permissions": [
+    "updater:default"
+  ]
+}

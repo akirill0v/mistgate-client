@@ -49,38 +49,15 @@
   },
   "bundle": {
     "active": true,
-    "targets": [
-      "nsis"
-    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
+      "icons/icon.icns",
       "icons/icon.ico"
     ],
     "publisher": "Mistgate",
     "shortDescription": "Mistgate VPN client",
-    "license": "AGPL-3.0-only",
-    "resources": {
-      "bin/mistgate-clientd.exe": "mistgate-clientd.exe",
-      "bin/wintun.dll": "wintun.dll"
-    },
-    "windows": {
-      "nsis": {
-        "installMode": "perMachine",
-        "installerHooks": "installer.nsh"
-      }
-    }
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJFRjFDNEMwRjc3M0FENkEKUldScXJYUDN3TVR4THBxWE40bHdlYWRVMGozVkJjOTRnUXpLenpXemxzVGxGWlhkbmhrdU1qMWgK",
-      "endpoints": [
-        "https://github.com/Mistgate/mistgate-client/releases/latest/download/latest.json"
-      ],
-      "windows": {
-        "installMode": "passive"
-      }
-    }
+    "license": "AGPL-3.0-only"
   }
 }

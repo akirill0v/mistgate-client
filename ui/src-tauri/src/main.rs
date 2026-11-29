@@ -180,19 +180,28 @@ fn clipboard_text() -> String {
 // notification centre starts nothing. Upgrade = a COM activator registered by the installer.
 #[tauri::command]
 fn notify(app: AppHandle, title: String, body: String) -> Result<(), String> {
-    use tauri_winrt_notification::Toast;
-    let short = |text: String, max: usize| text.chars().filter(|c| !c.is_control()).take(max).collect::<String>();
-    let dev = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.ends_with("target/debug") || dir.ends_with("target/release"))).unwrap_or(false);
-    let id = if dev { Toast::POWERSHELL_APP_ID.to_string() } else { app.config().identifier.clone() };
-    Toast::new(&id)
-        .title(&short(title, 80))
-        .text1(&short(body, 240))
-        .on_activated(move |_| {
-            show_main_window(&app, None);
-            Ok(())
-        })
-        .show()
-        .map_err(|_| "the notification could not be shown".to_string())
+    #[cfg(windows)]
+    {
+        use tauri_winrt_notification::Toast;
+        let short = |text: String, max: usize| text.chars().filter(|c| !c.is_control()).take(max).collect::<String>();
+        let dev = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.ends_with("target/debug") || dir.ends_with("target/release"))).unwrap_or(false);
+        let id = if dev { Toast::POWERSHELL_APP_ID.to_string() } else { app.config().identifier.clone() };
+        Toast::new(&id)
+            .title(&short(title, 80))
+            .text1(&short(body, 240))
+            .on_activated(move |_| {
+                show_main_window(&app, None);
+                Ok(())
+            })
+            .show()
+            .map_err(|_| "the notification could not be shown".to_string())
+    }
+    // ponytail: the WKWebView notification path is task 4's; until then the window is told so instead of failing silently.
+    #[cfg(not(windows))]
+    {
+        let _ = (app, title, body);
+        Err("notifications are not available on this system".to_string())
+    }
 }
 
 // A program's own icon for its tile on the Routes screen: the picture Windows shows for the exe, as raw pixels the
@@ -373,15 +382,18 @@ fn main() {
             }
         }
     }
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // One Mistgate per user session: a second start hands its arguments to the first and leaves. The first
         // brings its window up, and takes a mistgate:// link if that is what the start was for.
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if !offer_link(app, &args) {
                 show_main_window(app, None);
             }
-        }))
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        }));
+    // Updates replace a Windows installer: the macOS .app carries no updater (nor signing, nor installer).
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .manage(Shell {
             close_to_tray: AtomicBool::new(true),
             anchor: Mutex::new((0.0, 0.0)),

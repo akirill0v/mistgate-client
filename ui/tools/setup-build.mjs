@@ -5,6 +5,12 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'nod
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// Windows only: the setup program carries the NSIS installer, which a macOS build does not make.
+if (process.platform !== 'win32') {
+  console.log('setup program: nothing to build outside Windows');
+  process.exit(0);
+}
+
 const ui = join(dirname(fileURLToPath(import.meta.url)), '..');
 const tauri = join(ui, 'src-tauri');
 const release = join(tauri, 'target', 'release');
