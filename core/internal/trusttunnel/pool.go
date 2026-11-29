@@ -111,7 +111,9 @@ func (p *Pool) DialTCP(ctx context.Context, authority string) (net.Conn, error) 
 			}
 		}
 	}
+	start := startServiceStage(ctx)
 	client, err := p.acquire(ctx)
+	logServiceStage(start, "pool_acquire", err)
 	if err != nil {
 		giveBack()
 		return nil, err
@@ -377,11 +379,16 @@ func (p *Pool) dialExtra(ctx context.Context) (*Client, error) {
 		stop()
 		cancel()
 	}()
+	start := startServiceStage(ctx)
 	client, err := Dial(dialCtx, p.config)
+	logServiceStage(start, "h2_gateway_setup", err)
 	if err != nil {
 		return nil, err
 	}
-	if err := client.Check(dialCtx); err != nil {
+	start = startServiceStage(ctx)
+	err = client.Check(dialCtx)
+	logServiceStage(start, "h2_gateway_check", err)
+	if err != nil {
 		_ = client.Close()
 		return nil, err
 	}

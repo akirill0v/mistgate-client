@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -71,6 +75,64 @@ func testStreamOutlivesTheDialContext(t *testing.T, h3 bool) {
 
 // A server that never answers the CONNECT holds nothing for ever, whatever the caller's context says.
 func TestDialTCPHeaderWaitIsBounded(t *testing.T) { eachTransport(t, testDialTCPHeaderWaitIsBounded) }
+
+func TestServiceDialTrace(t *testing.T) {
+	setVar(t, &headerTimeout, 300*time.Millisecond)
+	eachTransport(t, func(t *testing.T, h3 bool) {
+		stub := newTransportEndpoint(t, h3, 0, func(w http.ResponseWriter, r *http.Request) {
+			if r.Host == "_check" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.Host == "silent-destination.test:443" {
+				<-r.Context().Done()
+				return
+			}
+			w.WriteHeader(http.StatusBadGateway)
+		})
+		client := stub.dial(t, "user", "password")
+		defer client.Close()
+		pool, err := NewPool(context.Background(), client, client.config, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		old := slog.Default()
+		var log bytes.Buffer
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&log, nil)))
+		defer slog.SetDefault(old)
+		for _, ctx := range []context.Context{context.Background(), ServiceDial(context.Background())} {
+			_, err := pool.DialTCP(ctx, "private-destination.test:443")
+			var status StatusError
+			if !errors.As(err, &status) || status.Code != http.StatusBadGateway {
+				t.Fatalf("CONNECT: %v", err)
+			}
+		}
+		if _, err := pool.DialTCP(ServiceDial(context.Background()), "silent-destination.test:443"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("silent CONNECT: %v", err)
+		}
+		entries := strings.Split(strings.TrimSpace(log.String()), "\n")
+		const prefix = "TrustTunnel service probe stage="
+		acquire := prefix + "pool_acquire outcome=ok duration_ms="
+		connect := prefix + client.Protocol() + "_connect outcome="
+		wants := []string{acquire, connect + "rejected duration_ms=", acquire, connect + "timeout duration_ms="}
+		if len(entries) != len(wants) {
+			t.Fatalf("service-only stage count: %v", entries)
+		}
+		for i, prefix := range wants {
+			var entry struct{ Msg string }
+			if err := json.Unmarshal([]byte(entries[i]), &entry); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(entry.Msg, prefix) {
+				t.Fatalf("stage %d: %q", i, entry.Msg)
+			}
+			if _, err := strconv.ParseUint(strings.TrimPrefix(entry.Msg, prefix), 10, 64); err != nil {
+				t.Fatalf("unsafe or missing duration: %q", entry.Msg)
+			}
+		}
+	})
+}
 
 func testDialTCPHeaderWaitIsBounded(t *testing.T, h3 bool) {
 	old := headerTimeout

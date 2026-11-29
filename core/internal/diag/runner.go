@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -311,12 +312,15 @@ func (r *Runner) check(ctx context.Context, sub string) (*Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	local, doh := checkDNS(ctx, physical, r.config)
+	result.DNS.Verdict = "unknown"
+	if runtime.GOOS != "darwin" { // physical DNS comparison is not available on Darwin
+		local, doh := checkDNS(ctx, physical, r.config)
+		result.DNS.Checked, result.DNS.Replaced = dnsReplacementCounts(local, doh)
+		result.DNS.Verdict = dnsVerdict(local, doh, result.DNS.Checked, result.DNS.Replaced)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	result.DNS.Checked, result.DNS.Replaced = dnsReplacementCounts(local, doh)
-	result.DNS.Verdict = dnsVerdict(local, doh, result.DNS.Checked, result.DNS.Replaced)
 	r.log("dns", fmt.Sprintf("verdict=%s checked=%d replaced=%d", result.DNS.Verdict, result.DNS.Checked, result.DNS.Replaced))
 	r.advance(4, 80)
 	if err := ctx.Err(); err != nil {

@@ -400,13 +400,18 @@ func (c *Client) Err() error {
 	return c.err
 }
 
-// DialTCP opens one HTTP/2 CONNECT stream to authority. As with net.Dialer, ctx bounds the dial only: the stream goes on
+// DialTCP opens one HTTP CONNECT stream to authority. As with net.Dialer, ctx bounds the dial only: the stream goes on
 // after it is cancelled and ends with Close or with the session.
 func (c *Client) DialTCP(ctx context.Context, authority string) (net.Conn, error) {
 	if ctx == nil || authority == "" || len(authority) > 320 {
 		return nil, ErrConfig
 	}
+	start := startServiceStage(ctx)
 	response, writer, cancel, err := c.openStream(ctx, authority, userAgentTCP)
+	if !start.IsZero() {
+		// CONNECT includes protocol-level stream queueing and response headers, not destination TLS.
+		logServiceStage(start, c.Protocol()+"_connect", err)
+	}
 	if err != nil {
 		return nil, err
 	}
