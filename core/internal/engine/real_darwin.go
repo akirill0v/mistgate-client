@@ -7,6 +7,7 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 	"github.com/mistgate/mistgate-client/core/internal/netcfg"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -31,10 +32,11 @@ type Real struct {
 }
 
 type darwinOps struct {
-	uplink    func(context.Context) (netcfg.Uplink, error)
-	connect   func(context.Context, context.Context, profile.Profile, netcfg.Uplink, []netip.Addr, int) (outbound, func() error, error)
-	open      func(int) (tun.Device, error)
-	configure func(context.Context, string, []netip.Addr, func() error) (func() error, error)
+	uplink      func(context.Context) (netcfg.Uplink, error)
+	connect     func(context.Context, context.Context, profile.Profile, netcfg.Uplink, []netip.Addr, int) (outbound, func() error, error)
+	open        func(int) (tun.Device, error)
+	configure   func(context.Context, string, []netip.Addr, func() error) (func() error, error)
+	checkRoutes func(string) error
 }
 type darwinRun struct {
 	ctx     context.Context
@@ -47,12 +49,35 @@ type darwinRun struct {
 type ownedDarwinTun struct {
 	tun.Device
 	closeDevice func() error
+	fatal       chan error
 }
 
 func (t ownedDarwinTun) Close() error { return t.closeDevice() }
 
+func (t ownedDarwinTun) failed(err error) {
+	if err != nil {
+		select {
+		case t.fatal <- err:
+		default:
+		}
+	}
+}
+func (t ownedDarwinTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	n, err := t.Device.Read(bufs, sizes, offset)
+	t.failed(err)
+	return n, err
+}
+func (t ownedDarwinTun) Write(bufs [][]byte, offset int) (int, error) {
+	n, err := t.Device.Write(bufs, offset)
+	if err == nil && n != len(bufs) {
+		err = io.ErrShortWrite
+	}
+	t.failed(err)
+	return n, err
+}
+
 func NewReal(load func() ([]profile.Profile, error), configured func() settings.Settings, geoStore *geo.Store, _ ...string) *Real {
-	return &Real{load: load, settings: configured, geo: geoStore, changed: make(chan struct{}, 1), ops: darwinOps{netcfg.PhysicalUplink, connectDarwin, openPacketUTun, netcfg.ConfigureTunnel}}
+	return &Real{load: load, settings: configured, geo: geoStore, changed: make(chan struct{}, 1), ops: darwinOps{netcfg.PhysicalUplink, connectDarwin, openPacketUTun, netcfg.ConfigureTunnel, netcfg.CheckTunnelRoutes}}
 }
 func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (info Info, err error) {
 	if target.Hold {
@@ -72,7 +97,8 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 	defer endStartup()
 	defer stop()
 	var cleanup []func() error
-	finish := func() {
+	finish := func(notify bool) {
+		notify = notify && life.Err() == nil
 		cancel()
 		for i := len(cleanup) - 1; i >= 0; i-- {
 			if e := cleanup[i](); e != nil {
@@ -81,12 +107,18 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 		}
 		r.mu.Lock()
 		r.run = nil
+		if notify {
+			select {
+			case r.changed <- struct{}{}:
+			default:
+			}
+		}
 		close(run.done)
 		r.mu.Unlock()
 	}
 	defer func() {
 		if err != nil {
-			finish()
+			finish(false)
 		}
 	}()
 	if r.load == nil {
@@ -149,7 +181,8 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 	if err != nil {
 		return Info{}, err
 	}
-	bridge, err := newGvisorBridge(life, ownedDarwinTun{raw, closeTun}, mtu, out, nil, nil, nil, nil, nil, nil, nil)
+	packetTun := ownedDarwinTun{raw, closeTun, make(chan error, 1)}
+	bridge, err := newGvisorBridge(life, packetTun, mtu, out, nil, nil, nil, nil, nil, nil, nil)
 	if err != nil {
 		return Info{}, err
 	}
@@ -160,6 +193,21 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 	}
 	if err != nil {
 		return Info{}, err
+	}
+	step(report, StepVerify)
+	if _, err := bridge.probe(startup, bridge.probeTargets(p.Verify), 5*time.Second); err != nil {
+		if startup.Err() != nil {
+			return Info{}, startup.Err()
+		}
+		return Info{}, failure("verify_failed", "verify tunnel connection: "+verifyReason(err))
+	}
+	select {
+	case <-packetTun.fatal:
+		return Info{}, failure("tunnel_failed", "utun packet I/O failed during setup")
+	default:
+	}
+	if err := r.ops.checkRoutes(name); err != nil {
+		return Info{}, &Failure{Code: "tunnel_failed", Err: err}
 	}
 	now, err := r.ops.uplink(startup)
 	if err != nil {
@@ -185,19 +233,17 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 		for {
 			select {
 			case <-life.Done():
-				finish()
+				finish(false)
 				return
+			case <-packetTun.fatal:
 			case <-ticker.C:
 				now, err := r.ops.uplink(life)
-				if err != nil || now != uplink {
-					finish()
-					select {
-					case r.changed <- struct{}{}:
-					default:
-					}
-					return
+				if err == nil && now == uplink && r.ops.checkRoutes(name) == nil {
+					continue
 				}
 			}
+			finish(true)
+			return
 		}
 	}()
 	name = p.Name

@@ -78,7 +78,7 @@ func configureTunnel(ctx context.Context, name string, dns []netip.Addr, closeDe
 	if err != nil {
 		return nil, err
 	}
-	for _, dst := range []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"} {
+	for _, dst := range splitDefaults {
 		prefix := netip.MustParsePrefix(dst)
 		family := "-inet"
 		if prefix.Addr().Is6() {
@@ -134,6 +134,30 @@ func routeAcknowledged(output, command, iface string) bool {
 	return !strings.Contains(line, "\n") && strings.HasPrefix(line, command+" net ") && strings.HasSuffix(line, ": gateway "+iface)
 }
 
+var splitDefaults = [...]string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"}
+
+// CheckTunnelRoutes checks the owned split defaults, not more-specific routes or DNS policy.
+func CheckTunnelRoutes(name string) error {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return err
+	}
+	return checkTunnelRoutes(iface.Index, splitRouteOwner)
+}
+
+func checkTunnelRoutes(index int, owner func(netip.Prefix) (int, error)) error {
+	for _, dst := range splitDefaults {
+		actual, err := owner(netip.MustParsePrefix(dst))
+		if err != nil {
+			return err
+		}
+		if actual != index {
+			return fmt.Errorf("route %s no longer belongs to utun index %d", dst, index)
+		}
+	}
+	return nil
+}
+
 func splitRouteOwner(prefix netip.Prefix) (int, error) {
 	family := unix.AF_INET
 	if prefix.Addr().Is6() {
@@ -148,14 +172,18 @@ func splitRouteOwner(prefix netip.Prefix) (int, error) {
 		if !ok || m.Flags&(unix.RTF_HOST|unix.RTF_IFSCOPE) != 0 || len(m.Addrs) <= unix.RTAX_NETMASK {
 			continue
 		}
+		index := m.Index
+		if m.Flags&unix.RTF_UP == 0 || m.Flags&(unix.RTF_REJECT|unix.RTF_BLACKHOLE|unix.RTF_GATEWAY) != 0 {
+			index = -1 // exact prefix is occupied but does not route directly to an interface
+		}
 		switch dst := m.Addrs[unix.RTAX_DST].(type) {
 		case *route.Inet4Addr:
 			if mask, ok := m.Addrs[unix.RTAX_NETMASK].(*route.Inet4Addr); ok && prefix.Addr().Is4() && dst.IP == prefix.Addr().As4() && mask.IP == [4]byte{0x80} {
-				return m.Index, nil
+				return index, nil
 			}
 		case *route.Inet6Addr:
 			if mask, ok := m.Addrs[unix.RTAX_NETMASK].(*route.Inet6Addr); ok && prefix.Addr().Is6() && dst.IP == prefix.Addr().As16() && mask.IP == [16]byte{0x80} {
-				return m.Index, nil
+				return index, nil
 			}
 		}
 	}

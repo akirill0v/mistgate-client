@@ -11,6 +11,21 @@ import (
 
 func fakeUtun(name string) (*net.Interface, error) { return &net.Interface{Index: 42, Name: name}, nil }
 
+func TestCheckTunnelRoutes(t *testing.T) {
+	bad := netip.MustParsePrefix("8000::/1")
+	for _, got := range []int{42, 0, 7, -1} {
+		err := checkTunnelRoutes(42, func(p netip.Prefix) (int, error) {
+			if p == bad {
+				return got, nil
+			}
+			return 42, nil
+		})
+		if (err == nil) != (got == 42) {
+			t.Errorf("owner %d: %v", got, err)
+		}
+	}
+}
+
 func TestRouteAcknowledgement(t *testing.T) {
 	for _, a := range []struct {
 		output string

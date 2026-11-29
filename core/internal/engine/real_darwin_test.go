@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"errors"
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"net"
 	"net/netip"
 	"slices"
@@ -18,29 +20,45 @@ import (
 
 type darwinFakeTun struct {
 	tun.Device
-	done   chan struct{}
-	closed func()
+	done     chan struct{}
+	closed   func()
+	readFail chan struct{}
+	writeErr error
 }
 
-func (*darwinFakeTun) Name() (string, error)                    { return "utun42", nil }
-func (*darwinFakeTun) BatchSize() int                           { return 1 }
-func (t *darwinFakeTun) Read([][]byte, []int, int) (int, error) { <-t.done; return 0, net.ErrClosed }
-func (t *darwinFakeTun) Close() error                           { t.closed(); close(t.done); return nil }
+func (*darwinFakeTun) Name() (string, error) { return "utun42", nil }
+func (*darwinFakeTun) BatchSize() int        { return 1 }
+func (t *darwinFakeTun) Read([][]byte, []int, int) (int, error) {
+	select {
+	case <-t.done:
+		return 0, net.ErrClosed
+	case <-t.readFail:
+		return 0, errors.New("injected read failure")
+	}
+}
+func (t *darwinFakeTun) Write([][]byte, int) (int, error) { return 0, t.writeErr }
+func (t *darwinFakeTun) Close() error                     { t.closed(); close(t.done); return nil }
 
-type darwinFakeOutbound struct{}
+type darwinFakeOutbound struct{ fail bool }
 
-func (darwinFakeOutbound) DialTCP(context.Context, netip.AddrPort) (net.Conn, error) {
-	return nil, net.ErrClosed
+func (o darwinFakeOutbound) DialTCP(_ context.Context, target netip.AddrPort) (net.Conn, error) {
+	if o.fail || target.String() != "192.0.2.5:8443" {
+		return nil, net.ErrClosed
+	}
+	left, right := net.Pipe()
+	right.Close()
+	return left, nil
 }
 func (darwinFakeOutbound) ListenUDP(context.Context) (packetFlow, error) { return nil, net.ErrClosed }
 
 func TestDarwinLifecycle(t *testing.T) {
-	for _, mode := range []string{"disconnect", "setup error", "uplink loss"} {
+	for _, mode := range []string{"disconnect", "setup error", "egress error", "uplink loss", "route loss", "read error", "write error"} {
 		t.Run(mode, func(t *testing.T) {
 			r := NewReal(func() ([]profile.Profile, error) {
-				return []profile.Profile{{ID: "fake", Name: "fake", Protocol: "hysteria2"}}, nil
+				return []profile.Profile{{ID: "fake", Name: "fake", Protocol: "hysteria2", Verify: "192.0.2.5:8443"}}, nil
 			}, func() settings.Settings { return settings.Settings{RouteMode: "all"} }, nil)
-			var offline atomic.Bool
+			var offline, routeLost atomic.Bool
+			readFail := make(chan struct{})
 			var order []string
 			errFake := errors.New("injected failure")
 			r.ops = darwinOps{
@@ -51,7 +69,7 @@ func TestDarwinLifecycle(t *testing.T) {
 					return netcfg.Uplink{}, nil
 				},
 				connect: func(_ context.Context, life context.Context, _ profile.Profile, _ netcfg.Uplink, _ []netip.Addr, _ int) (outbound, func() error, error) {
-					return darwinFakeOutbound{}, func() error {
+					return darwinFakeOutbound{fail: mode == "egress error"}, func() error {
 						if life.Err() == nil {
 							t.Error("lifetime not canceled before close")
 						}
@@ -60,7 +78,7 @@ func TestDarwinLifecycle(t *testing.T) {
 					}, nil
 				},
 				open: func(int) (tun.Device, error) {
-					return &darwinFakeTun{done: make(chan struct{}), closed: func() { order = append(order, "utun") }}, nil
+					return &darwinFakeTun{done: make(chan struct{}), readFail: readFail, writeErr: errFake, closed: func() { order = append(order, "utun") }}, nil
 				},
 				configure: func(_ context.Context, name string, dns []netip.Addr, closeTun func() error) (func() error, error) {
 					if name != "utun42" || len(dns) == 0 {
@@ -72,6 +90,12 @@ func TestDarwinLifecycle(t *testing.T) {
 					}
 					return clear, nil
 				},
+				checkRoutes: func(string) error {
+					if routeLost.Load() {
+						return errFake
+					}
+					return nil
+				},
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			_, err := r.Start(ctx, Target{Server: "fake"}, nil)
@@ -81,12 +105,30 @@ func TestDarwinLifecycle(t *testing.T) {
 				if !errors.Is(err, errFake) {
 					t.Fatalf("start: %v", err)
 				}
+			} else if mode == "egress error" {
+				if ErrorCode(err) != "verify_failed" {
+					t.Fatalf("start: %v", err)
+				}
 			} else {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if mode == "uplink loss" {
-					offline.Store(true)
+				if mode != "disconnect" {
+					switch mode {
+					case "uplink loss":
+						offline.Store(true)
+					case "route loss":
+						routeLost.Store(true)
+					case "read error":
+						close(readFail)
+					case "write error":
+						b, _ := r.active()
+						pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData([]byte{0x45})})
+						var list stack.PacketBufferList
+						list.PushBack(pkt)
+						b.link.WritePackets(list)
+						pkt.DecRef()
+					}
 					select {
 					case <-r.Changed():
 					case <-time.After(3 * time.Second):
