@@ -35,17 +35,25 @@ import (
 )
 
 func main() {
+	accountCommand, accountID := "allow", "SID"
+	if runtime.GOOS == "darwin" {
+		accountCommand, accountID = "allow-uid", "UID"
+	}
 	usage := func() {
-		fmt.Fprintln(os.Stderr, "usage: mistgate-clientd run [-fake] [-data <dir>] [-verify host:port] | allow <SID> | install [run flags] | uninstall")
+		if runtime.GOOS == "darwin" {
+			fmt.Fprintln(os.Stderr, "usage: mistgate-clientd run | allow-uid <UID> | install | uninstall")
+		} else {
+			fmt.Fprintln(os.Stderr, "usage: mistgate-clientd run [-fake] [-data <dir>] [-verify host:port] | allow <SID> | install [run flags] | uninstall")
+		}
 		os.Exit(2)
 	}
 	if len(os.Args) < 2 {
 		usage()
 	}
 	switch os.Args[1] {
-	case "allow":
+	case accountCommand:
 		if len(os.Args) != 3 {
-			fmt.Fprintln(os.Stderr, "usage: mistgate-clientd allow <SID>")
+			fmt.Fprintf(os.Stderr, "usage: mistgate-clientd %s <%s>\n", accountCommand, accountID)
 			os.Exit(2)
 		}
 		if err := allowAccount(os.Args[2]); err != nil {
@@ -57,6 +65,8 @@ func main() {
 		var err error
 		if os.Args[1] == "install" {
 			err = install(os.Args[2:])
+		} else if runtime.GOOS == "darwin" && len(os.Args) != 2 {
+			usage()
 		} else {
 			err = uninstall()
 		}
@@ -77,6 +87,10 @@ func main() {
 		os.Exit(2)
 	}
 
+	if runtime.GOOS == "darwin" && (*dataDir != ipc.DarwinDataDir || *fake || *verify != "" || flags.NArg() != 0) {
+		fmt.Fprintln(os.Stderr, "Darwin run requires the system data directory and no development overrides")
+		os.Exit(2)
+	}
 	start := func(ctx context.Context, powerEvents <-chan time.Duration) error {
 		return run(ctx, *fake, *dataDir, *verify, powerEvents)
 	}
@@ -212,6 +226,9 @@ func keepCrashOutput(dataDir string) {
 }
 
 func defaultDataDir() string {
+	if runtime.GOOS == "darwin" {
+		return ipc.DarwinDataDir
+	}
 	base := os.Getenv("ProgramData")
 	if base == "" {
 		base = os.TempDir()

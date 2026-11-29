@@ -39,6 +39,7 @@ const (
 	ServiceVersion = version.Service
 	API            = 0
 	DefaultQueue   = 64
+	DarwinDataDir  = "/Library/Application Support/Mistgate"
 )
 
 type Server struct {
