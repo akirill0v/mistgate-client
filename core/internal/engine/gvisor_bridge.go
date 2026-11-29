@@ -64,7 +64,8 @@ type gvisorBridge struct {
 	// noVPN6: the VPN carries no IPv6 (an AmneziaWG server that hands out an address and routes nothing, a Hysteria2
 	// server without IPv6). Asked once when the tunnel comes up. Names that go through the VPN then get no IPv6
 	// addresses and IPv6 connections are refused at once, so every app uses IPv4 instead of waiting on a dead path.
-	noVPN6 atomic.Bool
+	noVPN6       atomic.Bool
+	directFamily func(netip.Addr) bool
 
 	mu     sync.Mutex
 	closed bool
@@ -72,7 +73,7 @@ type gvisorBridge struct {
 	wg     sync.WaitGroup
 }
 
-func newGvisorBridge(parent context.Context, tunDevice tun.Device, mtu int, vpn, direct outbound, shouldDirect func(netip.Addr, string, []string) bool, hasSiteRules func() bool, track *geo.Tracker, names func(string) (bool, netip.AddrPort), apps *appRouter, doh *dohResolver) (*gvisorBridge, error) {
+func newGvisorBridge(parent context.Context, tunDevice tun.Device, mtu int, vpn, direct outbound, shouldDirect func(netip.Addr, string, []string) bool, hasSiteRules func() bool, track *geo.Tracker, names func(string) (bool, netip.AddrPort), apps *appRouter, doh *dohResolver, directFamily ...func(netip.Addr) bool) (*gvisorBridge, error) {
 	if vpn == nil {
 		return nil, errors.New("VPN outbound is unavailable")
 	}
@@ -120,6 +121,9 @@ func newGvisorBridge(parent context.Context, tunDevice tun.Device, mtu int, vpn,
 		ctx:          ctx,
 		cancel:       cancel,
 		flows:        make(map[*udpFlow]struct{}),
+	}
+	if len(directFamily) > 0 {
+		bridge.directFamily = directFamily[0]
 	}
 	tcpForwarder := tcp.NewForwarder(st, 0, 1024, bridge.forwardTCP)
 	udpForwarder := udp.NewForwarder(st, func(req *udp.ForwarderRequest) bool {
@@ -292,7 +296,7 @@ func (b *gvisorBridge) forwardTCP(req *tcp.ForwarderRequest) {
 	target := netip.AddrPortFrom(address.Unmap(), id.LocalPort)
 	// No IPv6 through the VPN and none beside it: refuse before accepting, so the app turns to IPv4 at once. (Accepted
 	// first, to read the name, the connection would hang on a path that carries nothing.)
-	if target.Addr().Is6() && b.noVPN6.Load() && !directIPv6() {
+	if target.Addr().Is6() && b.noVPN6.Load() && !b.canDirect(target.Addr()) {
 		req.Complete(true)
 		return
 	}
@@ -519,6 +523,7 @@ func (b *gvisorBridge) serveUDP(local net.Conn, remote packetFlow, target netip.
 	}
 	if target.Port() == 53 {
 		flow.names, flow.direct, flow.down, flow.noVPN6, flow.doh = b.names, b.direct, &b.dnsDown, b.noVPN6.Load, b.doh
+		flow.directFamily = b.canDirect
 	}
 	flow.lastActivity.Store(time.Now().UnixNano())
 	b.mu.Lock()
@@ -555,11 +560,12 @@ type udpFlow struct {
 	once         sync.Once
 
 	// Set for port 53 only; names == nil leaves every packet alone.
-	names  func(string) (bool, netip.AddrPort)
-	direct outbound
-	down   *atomic.Int64
-	noVPN6 func() bool  // port 53 only: the VPN carries no IPv6
-	doh    *dohResolver // port 53 only; nil: questions for the VPN stay plain
+	names        func(string) (bool, netip.AddrPort)
+	direct       outbound
+	down         *atomic.Int64
+	noVPN6       func() bool  // port 53 only: the VPN carries no IPv6
+	doh          *dohResolver // port 53 only; nil: questions for the VPN stay plain
+	directFamily func(netip.Addr) bool
 
 	sendMu  sync.Mutex // the VPN flow takes one writer at a time (Hysteria2 reuses one send buffer)
 	mu      sync.Mutex // guards the fields below; never held across a send
@@ -608,11 +614,18 @@ func (f *udpFlow) dnsPacket(payload []byte) bool {
 	}
 	// A name that goes direct on a machine without IPv6 beside the tunnel must not get IPv6 addresses: the app would
 	// connect to one, the flow could not leave, and the app would not fall back to IPv4.
-	if payload[end-4] == 0 && payload[end-3] == dnsTypeAAAA && !directIPv6() {
+	if payload[end-4] == 0 && payload[end-3] == dnsTypeAAAA && !f.canDirect6() {
 		_, _ = f.local.Write(noData(payload, end))
 		return true
 	}
 	return f.askDirect(payload, end, resolver) || f.askDoH(payload)
+}
+
+func (f *udpFlow) canDirect6() bool {
+	if f.directFamily != nil {
+		return f.directFamily(netip.IPv6Loopback())
+	}
+	return directIPv6()
 }
 
 // askDoH sends a question that goes through the VPN to the DoH resolver, when there is one and it is not resting. The
@@ -907,7 +920,7 @@ func (b *gvisorBridge) deadEnd6(target netip.AddrPort, app appVerdict) bool {
 	if !target.Addr().Is6() || !b.noVPN6.Load() {
 		return false
 	}
-	_, route := selectOutbound(target, "", b.rememberedNames(target, app, ""), b.shouldDirect, app, b.vpn, b.direct)
+	_, route := selectOutbound(target, "", b.rememberedNames(target, app, ""), b.shouldDirect, app, b.vpn, b.direct, b.canDirect)
 	return route == geo.ViaVPN
 }
 
@@ -926,7 +939,7 @@ func (b *gvisorBridge) dialTCP(ctx context.Context, target netip.AddrPort) (net.
 
 // dialTCPName also says which route the flow was given, even when the dial fails.
 func (b *gvisorBridge) dialTCPName(ctx context.Context, target netip.AddrPort, name string, app appVerdict) (net.Conn, geo.Route, error) {
-	out, route := selectOutbound(target, name, b.rememberedNames(target, app, name), b.shouldDirect, app, b.vpn, b.direct)
+	out, route := selectOutbound(target, name, b.rememberedNames(target, app, name), b.shouldDirect, app, b.vpn, b.direct, b.canDirect)
 	conn, err := out.DialTCP(ctx, target)
 	return conn, route, err
 }
@@ -937,19 +950,31 @@ func (b *gvisorBridge) listenUDP(ctx context.Context, target netip.AddrPort, app
 	if app == appNone && target.Port() != 53 && b.hasSiteRules != nil && b.hasSiteRules() && b.dns != nil {
 		remembered = b.dns.lookupNames(target.Addr())
 	}
-	out, _ := selectOutbound(target, name, remembered, b.shouldDirect, app, b.vpn, b.direct)
+	out, _ := selectOutbound(target, name, remembered, b.shouldDirect, app, b.vpn, b.direct, b.canDirect)
 	return out.ListenUDP(ctx)
+}
+
+func defaultDirectFamily(addr netip.Addr) bool { return addr.Is4() || directIPv6() }
+func (b *gvisorBridge) canDirect(addr netip.Addr) bool {
+	if b.directFamily != nil {
+		return b.directFamily(addr)
+	}
+	return defaultDirectFamily(addr)
 }
 
 // selectOutbound: the program's verdict replaces the site and address rules in its own direction. The DNS port, the
 // addresses that cannot go direct and IPv6 without a direct path stay as they are (block works before this, by name).
-func selectOutbound(target netip.AddrPort, name string, remembered []string, shouldDirect func(netip.Addr, string, []string) bool, app appVerdict, vpn, direct outbound) (outbound, geo.Route) {
+func selectOutbound(target netip.AddrPort, name string, remembered []string, shouldDirect func(netip.Addr, string, []string) bool, app appVerdict, vpn, direct outbound, family ...func(netip.Addr) bool) (outbound, geo.Route) {
 	address := target.Addr()
+	canDirect := defaultDirectFamily
+	if len(family) > 0 {
+		canDirect = family[0]
+	}
 	if app == appVPN {
 		return vpn, geo.ViaVPN
 	}
 	// Keep the adapter's configured DNS resolver on the VPN.
-	if direct != nil && target.Port() != 53 && directAddressAllowed(address) && (app == appDirect || shouldDirect != nil && shouldDirect(address, name, remembered)) && (address.Is4() || directIPv6()) {
+	if direct != nil && target.Port() != 53 && directAddressAllowed(address) && (app == appDirect || shouldDirect != nil && shouldDirect(address, name, remembered)) && canDirect(address) {
 		return direct, geo.ViaDirect
 	}
 	return vpn, geo.ViaVPN

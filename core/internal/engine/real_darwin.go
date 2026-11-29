@@ -132,9 +132,6 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 	if err != nil {
 		return Info{}, err
 	}
-	if configured.RouteMode != "" && configured.RouteMode != "all" {
-		return Info{}, failure("tunnel_failed", "selected routing mode is not yet supported on macOS")
-	}
 	p, ring, ok := profile.Ring(profiles, target.Server, target.Protocol, target.Sub, configured.Protocol, configured.Game)
 	if !ok {
 		return Info{}, failure("no_profile", "no matching profile")
@@ -166,7 +163,8 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 	}
 	dns := tunnelDNS(configured.DNSAddrs(), awgDNS, p.PanelDNS, defaultTunnelDNS)
 	step(report, StepHandshake)
-	out, closeOut, err := r.ops.connect(context.WithValue(startup, uplinkKey{}, uplink), context.WithValue(life, uplinkKey{}, uplink), p, uplink, dns, mtu)
+	scopedLife := context.WithValue(life, uplinkKey{}, uplink)
+	out, closeOut, err := r.ops.connect(context.WithValue(startup, uplinkKey{}, uplink), scopedLife, p, uplink, dns, mtu)
 	if closeOut != nil {
 		cleanup = append(cleanup, closeOut)
 	}
@@ -185,7 +183,20 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 		return Info{}, err
 	}
 	packetTun := ownedDarwinTun{raw, closeTun, make(chan error, 1)}
-	bridge, err := newGvisorBridge(life, packetTun, mtu, out, nil, nil, nil, nil, nil, nil, nil)
+	r.geo.SetPanelSites(panelSites(p.PanelSplit), p.PanelBlockAds)
+	cleanup = append(cleanup, func() error { r.geo.SetPanelSites(nil, false); return nil })
+	var doh *dohResolver
+	if p.PanelDoH != "" && len(configured.DNSAddrs()) == 0 {
+		doh = newDoH(scopedLife, p.PanelDoH, p.PanelDoHIPs, out, dns[0])
+		cleanup = append(cleanup, func() error { doh.close(); return nil })
+	}
+	supports := func(addr netip.Addr) bool { _, err := uplink.Interface(addr); return err == nil }
+	shouldDirect, hasSites, names := r.darwinRoutePolicy(p, supports)
+	var track *geo.Tracker
+	if r.geo != nil {
+		track = r.geo.Failures()
+	}
+	bridge, err := newGvisorBridge(scopedLife, packetTun, mtu, out, directOutbound{}, shouldDirect, hasSites, track, names, nil, doh, supports)
 	if err != nil {
 		return Info{}, err
 	}
@@ -253,7 +264,7 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 	if name == "" {
 		name = p.ID
 	}
-	return Info{Server: name, ServerID: p.ID, Protocol: p.Protocol, Route: "all", Purpose: p.Purpose}, nil
+	return Info{Server: name, ServerID: p.ID, Protocol: p.Protocol, Route: r.EffectiveRoute(r.routeSettings()), Purpose: p.Purpose}, nil
 }
 func (r *Real) Stop() {
 	r.mu.Lock()
@@ -360,19 +371,6 @@ func (r *Real) Stale() bool {
 	profiles, err := r.load()
 	return err == nil && pathChanged(p, profiles)
 }
-func (*Real) EffectiveRoute(settings.Settings) string { return "all" }
-func (r *Real) Routes(configured settings.Settings) geo.Routes {
-	return r.geo.Routes(configured.RouteMode, configured.RouteRegion, "")
-}
-func (r *Real) CheckSite(configured settings.Settings, name string) geo.Check {
-	return r.geo.CheckName(configured.RouteMode, "", name, false)
-}
-func (*Real) RefreshAutoRegion(onChange func()) {
-	if onChange != nil {
-		onChange()
-	}
-}
-
 func (*Real) Fastest(context.Context, Target, string) (string, bool) { return "", false }
 
 func (*Real) Measure(context.Context, []string) (map[string]time.Duration, []string) { return nil, nil }
