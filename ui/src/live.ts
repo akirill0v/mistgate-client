@@ -243,9 +243,8 @@ export function liveHome(Base: typeof DCLogic): typeof DCLogic {
         listen<{ up: boolean }>('mg://service', (e) => (e.payload.up ? this.sync() : this.setState({ cs: 'svc', wave: false }))),
         listen<{ mode: string; effective: string }>('mg://routes', (e) => { this.route = e.payload; this.paint(); }),
         // a subscription link from a mistgate:// link: put into the form like a pasted one, never fetched or added by itself
-        listen('mg://add', () => this.takeLink()),
+        listen('mg://add', () => this.takeLink()).then((off) => { this.takeLink(); return off; }),
       ];
-      this.takeLink();
       document.addEventListener('paste', this.onPaste, true);
       document.addEventListener('click', this.onWhere, true);
       document.addEventListener('keydown', this.onKeyDown, true);

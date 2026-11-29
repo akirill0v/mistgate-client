@@ -14,13 +14,16 @@ use std::time::{Duration, Instant};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, State, WindowEvent};
+
+#[cfg(not(target_os = "macos"))]
+use tauri::{PhysicalPosition, PhysicalSize};
 
 const TRAY_WIDTH: f64 = 372.0; // the design's quick panel (356) and a little air for its edge
 
 struct Shell {
     close_to_tray: AtomicBool,
-    // where the quick panel hangs: the tray icon's centre and top, in physical pixels
+    // Tray icon centre and top (physical pixels), or centre and bottom (macOS screen points).
     anchor: Mutex<(f64, f64)>,
     // a click on the tray icon first takes the focus from the panel (which hides it): that click must not reopen it
     hidden_at: Mutex<Instant>,
@@ -39,6 +42,7 @@ fn show_main_window(app: &AppHandle, screen: Option<String>) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn place_tray(app: &AppHandle, shell: &Shell) {
     let Some(window) = app.get_webview_window("tray") else { return };
     let (centre, top) = *shell.anchor.lock().unwrap();
@@ -52,6 +56,23 @@ fn place_tray(app: &AppHandle, shell: &Shell) {
         x = x.min(right - size.width as f64 - 8.0).max(left + 8.0);
     }
     let _ = window.set_position(PhysicalPosition::new(x, y.max(0.0)));
+}
+
+#[cfg(target_os = "macos")]
+fn place_tray(app: &AppHandle, shell: &Shell) {
+    let Some(window) = app.get_webview_window("tray") else { return };
+    let (centre, bottom) = *shell.anchor.lock().unwrap();
+    let size = window.outer_size().ok().map(|size| size.to_logical::<f64>(window.scale_factor().unwrap_or(1.0)))
+        .unwrap_or(LogicalSize::new(TRAY_WIDTH, 560.0));
+    let (mut x, mut y) = (centre - size.width / 2.0, bottom + 8.0);
+    if let Ok(Some(monitor)) = app.monitor_from_point(centre, bottom - 1.0) {
+        let work = monitor.work_area();
+        let origin = work.position.to_logical::<f64>(monitor.scale_factor());
+        let area = work.size.to_logical::<f64>(monitor.scale_factor());
+        x = x.min(origin.x + area.width - size.width).max(origin.x);
+        y = y.min(origin.y + area.height - size.height).max(origin.y);
+    }
+    let _ = window.set_position(tauri::LogicalPosition::new(x, y));
 }
 
 /// The tray icon for the current state, drawn by the window from the design's glyphs, and its tooltip.
@@ -130,6 +151,16 @@ fn open_url(url: String) -> Result<(), String> {
         }
         open(&url);
     }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(&url)
+            .stderr(std::process::Stdio::null())
+            .status().map_err(|_| "could not start the browser")?;
+        if !status.success() {
+            return Err("could not open the address".into());
+        }
+    }
     Ok(())
 }
 
@@ -167,7 +198,24 @@ fn clipboard_text() -> String {
         CloseClipboard();
         text
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        const LIMIT: u64 = 1 << 20;
+        let Ok(mut child) = Command::new("/usr/bin/pbpaste")
+            .env("LC_ALL", "en_US.UTF-8")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn() else { return String::new() };
+        let mut bytes = Vec::new();
+        let read = child.stdout.take().unwrap().take(LIMIT + 1).read_to_end(&mut bytes);
+        if child.wait().is_ok_and(|status| status.success()) && read.is_ok() && bytes.len() as u64 <= LIMIT {
+            return String::from_utf8(bytes).unwrap_or_default();
+        }
+        String::new()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     String::new()
 }
 
@@ -340,9 +388,32 @@ fn autostart(enabled: bool, minimized: bool) -> Result<(), String> {
 /// https link inside, or nothing. The link carries the person's token: it is never logged, and the window only shows
 /// what it would add and asks, as for a pasted link.
 fn link_of(args: &[String]) -> Option<String> {
-    let link = args.iter().find(|a| a.to_ascii_lowercase().starts_with("mistgate://add"))?;
-    let url = tauri::Url::parse(link).ok()?.query_pairs().find(|(key, _)| key == "url")?.1.into_owned();
-    (url.starts_with("https://") && url.len() <= 4096 && !url.chars().any(|c| c.is_control())).then_some(url)
+    args.iter().find_map(|arg| {
+        let link = tauri::Url::parse(arg).ok()?;
+        if link.scheme() != "mistgate"
+            || !link.host_str()?.eq_ignore_ascii_case("add")
+            || !matches!(link.path(), "" | "/")
+            || !link.username().is_empty()
+            || link.password().is_some()
+            || link.port().is_some()
+            || link.fragment().is_some()
+        {
+            return None;
+        }
+        let url = link.query_pairs().find(|(key, _)| key == "url")?.1.into_owned();
+        (url.starts_with("https://") && url.len() <= 4096
+            && !url.chars().any(char::is_control) && tauri::Url::parse(&url).ok()?.has_host()).then_some(url)
+    })
+}
+
+#[test]
+fn deep_link_requires_exact_add_action() {
+    let link = |arg: &str| link_of(&[arg.to_owned()]);
+    assert_eq!(link("mistgate://add?url=https%3A%2F%2Fexample.test").as_deref(), Some("https://example.test"));
+    for action in ["addition", "add/path", "add@add", "add:123"] {
+        assert!(link(&format!("mistgate://{action}?url=https://example.test")).is_none());
+    }
+    assert!(link("mistgate://add?url=https://").is_none());
 }
 
 /// Keeps the link for the window to take, and brings the window up on its first screen.
@@ -430,10 +501,26 @@ fn main() {
                     if shell.hidden_at.lock().unwrap().elapsed() < Duration::from_millis(300) {
                         return;
                     }
-                    let scale = window.scale_factor().unwrap_or(1.0);
-                    let position: PhysicalPosition<f64> = rect.position.to_physical(scale);
-                    let size: PhysicalSize<f64> = rect.size.to_physical(scale);
-                    *shell.anchor.lock().unwrap() = (position.x + size.width / 2.0, position.y);
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let scale = window.scale_factor().unwrap_or(1.0);
+                        let position: PhysicalPosition<f64> = rect.position.to_physical(scale);
+                        let size: PhysicalSize<f64> = rect.size.to_physical(scale);
+                        *shell.anchor.lock().unwrap() = (position.x + size.width / 2.0, position.y);
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        // tray-icon reports coordinates in the status item's backing scale.
+                        // Tao's cursor position is reported in the primary display's scale on macOS.
+                        let Ok(Some(primary)) = app.primary_monitor() else { return };
+                        let Ok(cursor) = app.cursor_position() else { return };
+                        let cursor = cursor.to_logical::<f64>(primary.scale_factor());
+                        let Ok(Some(display)) = app.monitor_from_point(cursor.x, cursor.y) else { return };
+                        let scale = display.scale_factor();
+                        let position = rect.position.to_logical::<f64>(scale);
+                        let size = rect.size.to_logical::<f64>(scale);
+                        *shell.anchor.lock().unwrap() = (position.x + size.width / 2.0, position.y + size.height);
+                    }
                     place_tray(app, &shell);
                     let _ = window.show();
                     let _ = window.set_focus();
@@ -468,6 +555,17 @@ fn main() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![bridge::rpc, tray_state, tray_menu, tray_fit, shell_prefs, show_main, autostart, quit_now, clipboard_text, open_url, pick_exe, app_icon, notify, take_link])
-        .run(tauri::generate_context!())
-        .expect("the window could not start");
+        .build(tauri::generate_context!())
+        .expect("the window could not start")
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            match _event {
+                tauri::RunEvent::Opened { urls } => {
+                    let args: Vec<_> = urls.into_iter().map(String::from).collect();
+                    offer_link(_app, &args);
+                }
+                tauri::RunEvent::Reopen { has_visible_windows: false, .. } => show_main_window(_app, None),
+                _ => {}
+            }
+        });
 }
