@@ -58,3 +58,56 @@ jobs:
           workspaces: ui/src-tauri
       - run: cargo check --locked
         working-directory: ui/src-tauri
+
+  macos-arm64:
+    name: macOS (arm64)
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: ui
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify runner architecture
+        run: test "$(uname -m)" = arm64
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+      - run: go test ./...
+        working-directory: core
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm build
+      - run: node tools/prepare-bundle.mjs
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri
+      - run: cargo check --locked
+        working-directory: ui/src-tauri
+      - name: Build unsigned macOS app
+        run: pnpm exec tauri build --bundles app --no-sign -- --locked
+      - name: Inspect macOS app bundle
+        run: |
+          contents=src-tauri/target/release/bundle/macos/Mistgate.app/Contents
+          plutil -lint "$contents/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw -o - "$contents/Info.plist")" = net.mistgate.client
+          app=$(plutil -extract CFBundleExecutable raw -o - "$contents/Info.plist")
+          for binary in "$contents/MacOS/$app" "$contents/Resources/mistgate-clientd"; do
+            test -f "$binary" && test -x "$binary" && test "$(lipo -archs "$binary")" = arm64 || exit 1
+          done
+          windows_files=$(find "$contents" -type f \( -iname '*.exe' -o -iname '*.dll' \) -print -quit)
+          if [[ -n "$windows_files" ]]; then
+            printf 'Unexpected Windows binary: %s\n' "$windows_files" >&2
+            exit 1
+          fi
