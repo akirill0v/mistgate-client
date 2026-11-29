@@ -6,9 +6,12 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
+#[cfg(any(windows, target_os = "macos"))]
+use tauri::Emitter;
+use tauri::{AppHandle, State};
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(windows)]
 const PIPE_NAME: &str = r"\\.\pipe\mistgate-client";
 const MAX_LINE_BYTES: usize = 1 << 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -104,24 +107,40 @@ fn timeout_for(method: &str) -> Duration {
 }
 
 pub fn spawn(app: AppHandle) -> BridgeState {
-    let (requests, receiver) = mpsc::channel(128);
-    let shared = Arc::new(Shared {
-        up: AtomicBool::new(false),
-        generation: AtomicU64::new(0),
-    });
-    let next_id = Arc::new(AtomicU64::new(1));
-
+    let (state, receiver) = bridge_channel();
     #[cfg(windows)]
-    tauri::async_runtime::spawn(run_bridge(app, receiver, shared.clone(), next_id.clone()));
+    let connect = || std::future::ready(open_verified_pipe());
+    #[cfg(target_os = "macos")]
+    let connect = open_verified_socket;
 
-    #[cfg(not(windows))]
+    #[cfg(any(windows, target_os = "macos"))]
+    tauri::async_runtime::spawn(run_bridge(
+        receiver,
+        state.shared.clone(),
+        state.next_id.clone(),
+        connect,
+        move |event, data| {
+            let _ = app.emit(event, data);
+        },
+    ));
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     drop((app, receiver));
 
-    BridgeState {
+    state
+}
+
+fn bridge_channel() -> (BridgeState, mpsc::Receiver<Command>) {
+    let (requests, receiver) = mpsc::channel(128);
+    let state = BridgeState {
         requests,
-        shared,
-        next_id,
-    }
+        shared: Arc::new(Shared {
+            up: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+        }),
+        next_id: Arc::new(AtomicU64::new(1)),
+    };
+    (state, receiver)
 }
 
 #[tauri::command]
@@ -205,33 +224,44 @@ fn encode_request_line(id: u64, method: &str, params: Value) -> Result<Vec<u8>, 
     Ok(line)
 }
 
-#[cfg(windows)]
-async fn run_bridge(
-    app: AppHandle,
+#[cfg(any(windows, target_os = "macos"))]
+async fn run_bridge<S, F>(
     mut requests: mpsc::Receiver<Command>,
     shared: Arc<Shared>,
     next_id: Arc<AtomicU64>,
-) {
+    mut connect: impl FnMut() -> F,
+    emit: impl Fn(&'static str, Value),
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: std::future::Future<Output = Result<S, String>>,
+{
     let mut backoff = MIN_BACKOFF;
     loop {
-        match open_verified_pipe() {
-            Ok(pipe) => {
-                set_service_state(&app, &shared, true);
+        match connect().await {
+            Ok(stream) => {
+                set_service_state(&emit, &shared, true);
                 backoff = MIN_BACKOFF;
                 let mut pending = HashMap::new();
-                let outcome =
-                    run_connected(&app, &mut requests, &shared, &next_id, pipe, &mut pending).await;
-                set_service_state(&app, &shared, false);
+                let outcome = run_connected(
+                    &emit,
+                    &mut requests,
+                    &shared,
+                    &next_id,
+                    stream,
+                    &mut pending,
+                )
+                .await;
+                set_service_state(&emit, &shared, false);
                 fail_pending(&mut pending, service_down());
                 if requests.is_closed() {
                     return;
                 }
                 if let Err(reason) = outcome {
-                    log_bridge(&app, &format!("IPC disconnected: {reason}"));
+                    log_bridge(&emit, &format!("IPC disconnected: {reason}"));
                 }
             }
             Err(reason) => {
-                log_bridge(&app, &format!("IPC connection rejected: {reason}"));
+                log_bridge(&emit, &format!("IPC connection rejected: {reason}"));
             }
         }
 
@@ -243,7 +273,7 @@ async fn run_bridge(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn wait_while_down(requests: &mut mpsc::Receiver<Command>, delay: Duration) -> bool {
     let timer = tokio::time::sleep(delay);
     tokio::pin!(timer);
@@ -258,18 +288,18 @@ async fn wait_while_down(requests: &mut mpsc::Receiver<Command>, delay: Duration
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn run_connected(
-    app: &AppHandle,
+    emit: &impl Fn(&'static str, Value),
     requests: &mut mpsc::Receiver<Command>,
     shared: &Shared,
     next_id: &AtomicU64,
-    pipe: tokio::net::windows::named_pipe::NamedPipeClient,
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     pending: &mut HashMap<u64, Pending>,
 ) -> Result<(), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let (mut reader, mut writer) = tokio::io::split(pipe);
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let hello_id = next_id.fetch_add(1, Ordering::Relaxed);
     let subscribe_id = next_id.fetch_add(1, Ordering::Relaxed);
     pending.insert(hello_id, Pending::Hello);
@@ -302,16 +332,16 @@ async fn run_connected(
         prune_closed_requests(pending);
         tokio::select! {
             result = reader.read(&mut buffer) => {
-                let count = result.map_err(|error| format!("pipe read failed: {error}"))?;
+                let count = result.map_err(|error| format!("IPC read failed: {error}"))?;
                 if count == 0 {
-                    return Err("service closed the pipe".into());
+                    return Err("service closed the connection".into());
                 }
                 let lines = decoder.feed(&buffer[..count]).map_err(|error| error.message)?;
                 for line in lines {
                     let message: Value = serde_json::from_slice(&line)
                         .map_err(|_| "service sent invalid JSON".to_string())?;
                     if let Some(event_name) = message.get("event").and_then(Value::as_str) {
-                        emit_service_event(app, event_name, message.get("data").cloned().unwrap_or(Value::Null));
+                        emit_service_event(emit, event_name, message.get("data").cloned().unwrap_or(Value::Null));
                         continue;
                     }
                     let Some(id) = matching_response_id(pending, &message) else {
@@ -354,7 +384,7 @@ async fn run_connected(
                         }
                         pending.insert(id, Pending::Request(reply));
                         if let Err(error) = writer.write_all(&line).await {
-                            return Err(format!("pipe write failed: {error}"));
+                            return Err(format!("IPC write failed: {error}"));
                         }
                     }
                     None => return Err("bridge request channel closed".into()),
@@ -367,7 +397,7 @@ async fn run_connected(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn decode_rpc_response(message: &Value) -> Result<Value, RpcError> {
     if let Some(error) = message.get("error") {
         Err(serde_json::from_value(error.clone()).unwrap_or(RpcError {
@@ -386,7 +416,7 @@ fn decode_rpc_response(message: &Value) -> Result<Value, RpcError> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn prune_closed_requests(pending: &mut HashMap<u64, Pending>) {
     pending.retain(|_, entry| match entry {
         Pending::Request(reply) => !reply.is_closed(),
@@ -394,7 +424,7 @@ fn prune_closed_requests(pending: &mut HashMap<u64, Pending>) {
     });
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn fail_pending(pending: &mut HashMap<u64, Pending>, error: RpcError) {
     for (_, entry) in pending.drain() {
         if let Pending::Request(reply) = entry {
@@ -403,14 +433,14 @@ fn fail_pending(pending: &mut HashMap<u64, Pending>, error: RpcError) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn fail_command(command: Command, error: RpcError) {
     let Command::Request { reply, .. } = command;
     let _ = reply.send(Err(error));
 }
 
-#[cfg(windows)]
-fn emit_service_event(app: &AppHandle, event: &str, data: Value) {
+#[cfg(any(windows, target_os = "macos"))]
+fn emit_service_event(emit: &impl Fn(&'static str, Value), event: &str, data: Value) {
     let target = match event {
         "status" => "mg://status",
         "traffic" => "mg://traffic",
@@ -421,36 +451,60 @@ fn emit_service_event(app: &AppHandle, event: &str, data: Value) {
         "routes" => "mg://routes",
         _ => return,
     };
-    let _ = app.emit(target, data);
+    emit(target, data);
 }
 
-#[cfg(windows)]
-fn set_service_state(app: &AppHandle, shared: &Shared, up: bool) {
+#[cfg(any(windows, target_os = "macos"))]
+fn set_service_state(emit: &impl Fn(&'static str, Value), shared: &Shared, up: bool) {
     if shared.up.swap(up, Ordering::AcqRel) != up {
         shared.generation.fetch_add(1, Ordering::AcqRel);
-        let _ = app.emit("mg://service", json!({"up": up}));
+        emit("mg://service", json!({"up": up}));
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 // ponytail: bridge diagnostics reach the debugger and window event stream, but are not persisted locally.
-fn log_bridge(app: &AppHandle, message: &str) {
+fn log_bridge(emit: &impl Fn(&'static str, Value), message: &str) {
     use std::time::{SystemTime, UNIX_EPOCH};
-    use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 
-    let mut wide: Vec<u16> = format!("Mistgate bridge: {message}")
-        .encode_utf16()
-        .collect();
-    wide.push(0);
-    unsafe { OutputDebugStringW(wide.as_ptr()) };
+        let mut wide: Vec<u16> = format!("Mistgate bridge: {message}")
+            .encode_utf16()
+            .collect();
+        wide.push(0);
+        unsafe { OutputDebugStringW(wide.as_ptr()) };
+    }
     let t_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
-    let _ = app.emit(
+    emit(
         "mg://log",
         json!({"t_unix_ms": t_unix_ms, "level": "warn", "msg": message}),
     );
+}
+
+#[cfg(target_os = "macos")]
+async fn open_verified_socket() -> Result<tokio::net::UnixStream, String> {
+    const SOCKET_PATH: &str = "/Library/Application Support/MistgateIPC/mistgate.sock";
+    let stream = tokio::net::UnixStream::connect(SOCKET_PATH)
+        .await
+        .map_err(|error| format!("socket connect failed: {error}"))?;
+    verify_unix_peer(stream)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_unix_peer(stream: tokio::net::UnixStream) -> Result<tokio::net::UnixStream, String> {
+    // Check kernel credentials on the connected socket, not metadata at its path.
+    let peer = stream
+        .peer_cred()
+        .map_err(|error| format!("could not read socket peer credentials: {error}"))?;
+    if peer.uid() != 0 {
+        return Err("socket peer is not root".into());
+    }
+    Ok(stream)
 }
 
 #[cfg(windows)]
@@ -517,14 +571,21 @@ fn open_verified_pipe() -> Result<tokio::net::windows::named_pipe::NamedPipeClie
 /// cannot be opened by an ordinary program (ProcessIdToSessionId is refused for it), the list can be read by anyone.
 #[cfg(windows)]
 fn session_of(pid: u32) -> Option<u32> {
-    use windows_sys::Win32::System::RemoteDesktop::{WTSEnumerateProcessesW, WTSFreeMemory, WTS_PROCESS_INFOW};
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTSEnumerateProcessesW, WTSFreeMemory, WTS_PROCESS_INFOW,
+    };
     let mut list: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
     let mut count = 0u32;
     // null: this machine (WTS_CURRENT_SERVER_HANDLE)
-    if unsafe { WTSEnumerateProcessesW(std::ptr::null_mut(), 0, 1, &mut list, &mut count) } == 0 || list.is_null() {
+    if unsafe { WTSEnumerateProcessesW(std::ptr::null_mut(), 0, 1, &mut list, &mut count) } == 0
+        || list.is_null()
+    {
         return None;
     }
-    let found = unsafe { std::slice::from_raw_parts(list, count as usize) }.iter().find(|p| p.ProcessId == pid).map(|p| p.SessionId);
+    let found = unsafe { std::slice::from_raw_parts(list, count as usize) }
+        .iter()
+        .find(|p| p.ProcessId == pid)
+        .map(|p| p.SessionId);
     unsafe { WTSFreeMemory(list as _) };
     found
 }
@@ -656,6 +717,149 @@ mod tests {
             backoff = next_backoff(backoff);
             assert_eq!(backoff, Duration::from_millis(millis));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unix_bridge_reconnects_and_resubscribes() {
+        use super::*;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixStream;
+
+        let (client1, server1) = UnixStream::pair().unwrap();
+        let (client2, server2) = UnixStream::pair().unwrap();
+        let mut clients = [client1, client2].into_iter();
+        let (state, requests) = bridge_channel();
+        let (emit, mut events) = mpsc::unbounded_channel();
+        let bridge = tokio::spawn(run_bridge(
+            requests,
+            state.shared.clone(),
+            state.next_id.clone(),
+            // Only the production connector requires a root peer. Exercise the protocol with local fakes.
+            move || std::future::ready(Ok(clients.next().expect("unexpected reconnect"))),
+            move |event, data| {
+                let _ = emit.send((event, data));
+            },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (round, server) in [(1, server1), (2, server2)] {
+                let mut server = BufReader::new(server);
+                let mut line = String::new();
+                assert_eq!(
+                    events.recv().await.unwrap(),
+                    ("mg://service", json!({"up": true}))
+                );
+                for (method, result) in [
+                    ("hello", json!({"api": 0, "trusted": true})),
+                    ("subscribe", json!({})),
+                ] {
+                    line.clear();
+                    server.read_line(&mut line).await.unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["method"], method);
+                    if method == "subscribe" {
+                        assert!(request["params"]["events"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!("status")));
+                    }
+                    let response = json!({"id": request["id"], "result": result});
+                    server
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                let serve_rpc = async {
+                    line.clear();
+                    server.read_line(&mut line).await.unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["method"], "status");
+                    let response = json!({"id": request["id"], "result": {"round": round}});
+                    let event = json!({"event": "status", "data": {"round": round}});
+                    server
+                        .write_all(format!("{response}\n{event}\n").as_bytes())
+                        .await
+                        .unwrap();
+                };
+                let (reply, ()) = tokio::join!(state.rpc("status".into(), Value::Null), serve_rpc);
+                assert_eq!(reply.unwrap(), json!({"round": round}));
+                assert_eq!(
+                    events.recv().await.unwrap(),
+                    ("mg://status", json!({"round": round}))
+                );
+                drop(server);
+                assert_eq!(
+                    events.recv().await.unwrap(),
+                    ("mg://service", json!({"up": false}))
+                );
+                assert_eq!(
+                    state
+                        .rpc("status".into(), Value::Null)
+                        .await
+                        .unwrap_err()
+                        .code,
+                    "service_down"
+                );
+                if round == 1 {
+                    assert_eq!(events.recv().await.unwrap().0, "mg://log");
+                }
+            }
+        })
+        .await
+        .expect("fake IPC timed out");
+        drop(state);
+        bridge.await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unix_bridge_rejects_non_root_before_writing() {
+        use super::*;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::UnixStream;
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        if client.peer_cred().unwrap().uid() == 0 {
+            return; // This test requires an unprivileged runner.
+        }
+        let mut client = Some(client);
+        let (state, requests) = bridge_channel();
+        let (emit, mut events) = mpsc::unbounded_channel();
+        let bridge = tokio::spawn(run_bridge(
+            requests,
+            state.shared.clone(),
+            state.next_id.clone(),
+            move || {
+                std::future::ready(verify_unix_peer(
+                    client.take().expect("unexpected reconnect"),
+                ))
+            },
+            move |event, data| {
+                let _ = emit.send((event, data));
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (event, data) = events.recv().await.unwrap();
+            assert_eq!(event, "mg://log");
+            assert_eq!(
+                data["msg"],
+                "IPC connection rejected: socket peer is not root"
+            );
+            assert_eq!(
+                state
+                    .rpc("status".into(), Value::Null)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "service_down"
+            );
+            assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+            drop(state);
+            bridge.await.unwrap();
+        })
+        .await
+        .expect("fake IPC timed out");
     }
 
     #[test]
