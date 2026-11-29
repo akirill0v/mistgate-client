@@ -283,9 +283,10 @@ func (r *Real) active() (*gvisorBridge, outbound) {
 	}
 	return r.run.bridge, r.run.out
 }
-func (*Real) Hold() bool     { return false }
-func (*Real) Reapply()       {}
-func (*Real) Stats() Traffic { return Traffic{} }
+func (*Real) Hold() bool         { return false }
+func (*Real) SupportsHold() bool { return false }
+func (*Real) Reapply()           {}
+func (*Real) Stats() Traffic     { return Traffic{} }
 func (r *Real) Received() uint64 {
 	b, _ := r.active()
 	if b == nil {
