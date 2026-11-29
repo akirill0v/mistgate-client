@@ -69,7 +69,14 @@ func systemKeychainKey(create bool) (key [32]byte, err error) {
 		return key, fmt.Errorf("disable Keychain interaction (OSStatus %d)", status)
 	}
 	if status := C.system_key((*C.uchar)(&key[0]), C.bool(create)); status != 0 {
-		return [32]byte{}, fmt.Errorf("access System Keychain subscription key (OSStatus %d)", status)
+		return [32]byte{}, keychainStatusError(int32(status))
 	}
 	return key, nil
+}
+
+func keychainStatusError(status int32) error {
+	if status == int32(C.errSecInteractionNotAllowed) || status == int32(C.errSecAuthFailed) {
+		return fmt.Errorf("access System Keychain subscription key (OSStatus %d: daemon binary is not trusted by the existing System Keychain item ACL)", status)
+	}
+	return fmt.Errorf("access System Keychain subscription key (OSStatus %d)", status)
 }

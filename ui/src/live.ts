@@ -569,7 +569,7 @@ export function liveHome(Base: typeof DCLogic): typeof DCLogic {
     renderVals() {
       const wls = this.wls(), wlSel = this.wlPicked(), real = this.state;
       let v: any;
-      this.state = { ...real, wl: wls.length ? 'yes' : 'none', wlN: wls.length > 1 ? 3 : 1, ...(wlSel ? { sel: 'wl' } : {}) };
+      this.state = { ...real, phase: real?.phase ?? 'off', wl: wls.length ? 'yes' : 'none', wlN: wls.length > 1 ? 3 : 1, ...(wlSel ? { sel: 'wl' } : {}) };
       try { v = super.renderVals(); } finally { this.state = real; }
       PROTO.trusttunnel[0] = 'isTt' in (v.cur ?? {}) ? 'tt' : 'vless';
       const s: Status | null = this.live;
@@ -582,9 +582,33 @@ export function liveHome(Base: typeof DCLogic): typeof DCLogic {
       // "Unblock": open the network, stay off. Held by the "always" kill switch, that means stepping it down:
       // the service opens the network and reports off.
       v.csUnblock = () => (s?.error === 'kill_switch' ? void rpc('settings.set', { kill_switch: 'while' }).catch(() => {}) : this.ask('disconnect'));
+      v.csFix = () => {
+        if (this.st().fix) return;
+        this.setState({ fix: true });
+        rpc<Status>('status').then(
+          (st) => { this.setState({ fix: false }); this.apply(st); this.sync(); },
+          () => this.setState({ fix: false, cs: 'svc', wave: false }),
+        );
+      };
       v.det = { on: false }; // the detector's chip is the design's sample until the detectors exist
       if (v.isErr) v.csS = s?.error === 'kill_switch_unsupported' ? words().ksUnavailable[2] : '';
-      if (this.subsList) this.subsVals(v, on ? s : null);
+      if (this.subsList) {
+        this.subsVals(v, on ? s : null);
+      } else {
+        // Before the service answers (or while it is down), never show the design mockup's sample data.
+        const title = v.isSvc ? v.csT : '';
+        const note = v.isSvc ? v.csS : '';
+        Object.assign(v, {
+          hasPlan: false,
+          sub: { name: title || '—', ini: '—', tone: 'add', host: '', st: '', stCls: '', meta: note, metaC: v.isSvc ? 'stale' : '', src: '', srcT: '', srcCls: 'hide' },
+          subs: [], subsOpen: false, toggleSubs: () => {},
+          rows: [], rowsBad: [], badLbl: 'hide', srvN: 0, hasSrv: false, noSrvList: true, seT: title, seS: note,
+          tgN: 0, noTg: true, hasTg: false, tgeT: title, tgeS: note,
+          showBar: false, tipC: '', tip: { pl: [] },
+          down: '0.0', up: '0.0', timer: '0:00:00',
+        });
+        if (v.wl) Object.assign(v.wl, { has: false, hint: false, onNow: false });
+      }
       if (wlSel) v.msTxt.cur = v.cur.ms = '—'; // the channel has no latency number
       return v;
     }

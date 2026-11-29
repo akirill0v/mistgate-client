@@ -179,7 +179,7 @@ export function liveTray(Base: typeof DCLogic): typeof DCLogic {
       const wlC = (wlUsed && wls.find((x) => x.id === s!.server_id)) || wls.find((x) => x.id === picked) || wls.find((x) => x.id === pref.get('wl')) || wls[0];
       const real = this.state;
       let v: any;
-      this.state = { ...real, wl: wls.length ? 'yes' : 'none', ...(wlSel ? { sel: 'wl' } : {}) };
+      this.state = { ...real, ts: real?.ts ?? state, wl: wls.length ? 'yes' : 'none', ...(wlSel ? { sel: 'wl' } : {}) };
       try { v = super.renderVals(); } finally { this.state = real; }
       const nodes = nodesOf(servers); // one row per node, as in the main window's list
       const sel: string = this.state?.liveSel || 'auto';
@@ -188,7 +188,7 @@ export function liveTray(Base: typeof DCLogic): typeof DCLogic {
       const name = flagOf(target).text;
 
       v.isFly = true; v.isMenu = v.isTip = v.isToast = false;
-      v.subName = sub?.name ?? v.subName;
+      v.subName = sub?.name ?? '';
       v.subMeta = sub ? words().servers(servers.length) : '';
       v.H = { ...v.H };
       if (state === 'on' && s) {
@@ -200,7 +200,7 @@ export function liveTray(Base: typeof DCLogic): typeof DCLogic {
       v.toggle = () => (state === 'on' || state === 'ing' ? void rpc('disconnect').catch(() => {}) : this.connect());
       // held by the "always" kill switch, unblocking means stepping it down (as on Home)
       v.unblock = () => void (s?.error === 'kill_switch' ? rpc('settings.set', { kill_switch: 'while' }) : rpc('disconnect')).catch(() => {});
-      const auto = v.rows?.[0];
+      const auto = nodes.length ? v.rows?.[0] : null;
       v.rows = [
         ...(auto ? [{ ...auto, ms: '—', c: sel === 'auto' && !wlSel ? 'on' : '', on: sel === 'auto' && !wlSel ? 'true' : 'false', nowC: 'hide', go: () => this.pick('auto') }] : []),
         // ponytail: the first five nodes, as the design's panel has room for; the full list is one press away

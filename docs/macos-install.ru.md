@@ -208,8 +208,22 @@ open "$app"
 
 ## 9. Частые проблемы и восстановление
 
-### UI пишет, что служба недоступна (`The Mistgate service is not available`)
+### UI пишет, что служба недоступна (`The Mistgate service is not available` / «Служба не отвечает»)
 - Проверьте статус демона: `sudo /bin/launchctl print system/com.mistgate.clientd`.
+- Если демон перезапускается с ошибкой (`last exit code = 1`, `state = spawn scheduled`), посмотрите причину в логе запусков:
+  ```sh
+  sudo cat "/Library/Application Support/Mistgate/crash.log"
+  ```
+  (или временно остановите `launchd`-службу и запустите `sudo /Library/PrivilegedHelperTools/com.mistgate.clientd run -data "/Library/Application Support/Mistgate"` в терминале, чтобы увидеть вывод напрямую).
+- Если в ошибке указан `OSStatus -25308` / `-25293` (несоответствие ACL записи в `System.keychain` после пересборки неподписанного бинарника):
+  - **Чистый сброс** (подписку нужно будет добавить заново):
+    ```sh
+    sudo /Library/PrivilegedHelperTools/com.mistgate.clientd uninstall
+    sudo security delete-generic-password -s "com.mistgate.client.subscriptions" -a "aes-256-v1" /Library/Keychains/System.keychain
+    sudo rm -f "/Library/Application Support/Mistgate/subscriptions.bin"
+    sudo /Library/PrivilegedHelperTools/com.mistgate.clientd install
+    ```
+  - **Сохранить старую подписку**: откройте «Связку ключей» → `Система` → `com.mistgate.client.subscriptions` → вкладка «Доступ», добавьте новый `/Library/PrivilegedHelperTools/com.mistgate.clientd` и выполните `sudo /bin/launchctl kickstart -k system/com.mistgate.clientd`.
 - Проверьте, что ваш UID добавлен в список разрешённых:
   ```sh
   id -u

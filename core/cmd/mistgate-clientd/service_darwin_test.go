@@ -2,9 +2,14 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/mistgate/mistgate-client/core/internal/safe"
+	"golang.org/x/sys/unix"
 )
 
 func TestDarwinLifecycle(t *testing.T) {
@@ -54,5 +59,48 @@ func TestDarwinLifecycle(t *testing.T) {
 	}
 	if content, err := os.ReadFile(path); err != nil || string(content) != "foreign" || calls != 3 {
 		t.Fatalf("foreign content %q, calls %d, err %v", content, calls, err)
+	}
+}
+
+func TestDarwinServiceStderrRedirect(t *testing.T) {
+	savedFD, err := unix.Dup(int(os.Stderr.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedSafeOut := safe.Out
+	t.Cleanup(func() {
+		_ = unix.Dup2(savedFD, int(os.Stderr.Fd()))
+		_ = unix.Close(savedFD)
+		safe.Out = savedSafeOut
+	})
+
+	logPath := filepath.Join(t.TempDir(), "crash.log")
+	file, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	// Outside launchd, stderr and safe.Out stay untouched.
+	t.Setenv("XPC_SERVICE_NAME", "")
+	serviceStderrTo(file)
+	if safe.Out == file {
+		t.Fatal("redirected safe.Out outside launchd")
+	}
+
+	// Under launchd, stderr writes and safe.Out go to crash.log.
+	t.Setenv("XPC_SERVICE_NAME", daemonLabel)
+	serviceStderrTo(file)
+	if safe.Out != file {
+		t.Fatal("safe.Out was not redirected under launchd")
+	}
+	fmt.Fprintln(os.Stderr, "startup failure marker")
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "startup failure marker") {
+		t.Fatalf("crash.log = %q, want startup failure marker", data)
 	}
 }

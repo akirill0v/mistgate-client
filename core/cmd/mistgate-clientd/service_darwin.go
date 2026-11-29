@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mistgate/mistgate-client/core/internal/ipc"
+	"github.com/mistgate/mistgate-client/core/internal/safe"
 	"golang.org/x/sys/unix"
 )
 
@@ -41,12 +42,21 @@ const daemonPlistContent = `<?xml version="1.0" encoding="UTF-8"?>
 `
 
 func isLocalSystemProcess() bool { return false } // The SID-based Windows policy is not used on Darwin.
-func serviceStderrTo(*os.File)   {}
+func isDarwinLaunchd() bool      { return os.Getenv("XPC_SERVICE_NAME") == daemonLabel }
+
+// Under launchd stderr has no console; route startup and runtime errors to crash.log.
+func serviceStderrTo(file *os.File) {
+	if !isDarwinLaunchd() {
+		return
+	}
+	_ = unix.Dup2(int(file.Fd()), int(os.Stderr.Fd()))
+	safe.Out = file
+}
 
 func runAsService(run func(context.Context, <-chan time.Duration) error) (bool, error) {
 	err := startDarwinService(run)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "%s %v\n", time.Now().UTC().Format(time.RFC3339), err)
 	}
 	return true, err
 }
