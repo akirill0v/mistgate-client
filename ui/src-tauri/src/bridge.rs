@@ -111,7 +111,7 @@ pub fn spawn(app: AppHandle) -> BridgeState {
     #[cfg(windows)]
     let connect = || std::future::ready(open_verified_pipe());
     #[cfg(target_os = "macos")]
-    let connect = open_verified_socket;
+    let connect = || open_verified_socket(std::path::Path::new(SOCKET_PATH));
 
     #[cfg(any(windows, target_os = "macos"))]
     tauri::async_runtime::spawn(run_bridge(
@@ -487,16 +487,13 @@ fn log_bridge(emit: &impl Fn(&'static str, Value), message: &str) {
 }
 
 #[cfg(target_os = "macos")]
-async fn open_verified_socket() -> Result<tokio::net::UnixStream, String> {
-    const SOCKET_PATH: &str = "/Library/Application Support/MistgateIPC/mistgate.sock";
-    let stream = tokio::net::UnixStream::connect(SOCKET_PATH)
-        .await
-        .map_err(|error| format!("socket connect failed: {error}"))?;
-    verify_unix_peer(stream)
-}
+const SOCKET_PATH: &str = "/Library/Application Support/MistgateIPC/mistgate.sock";
 
 #[cfg(target_os = "macos")]
-fn verify_unix_peer(stream: tokio::net::UnixStream) -> Result<tokio::net::UnixStream, String> {
+async fn open_verified_socket(path: &std::path::Path) -> Result<tokio::net::UnixStream, String> {
+    let stream = tokio::net::UnixStream::connect(path)
+        .await
+        .map_err(|error| format!("socket connect failed: {error}"))?;
     // Check kernel credentials on the connected socket, not metadata at its path.
     let peer = stream
         .peer_cred()
@@ -788,7 +785,20 @@ mod tests {
                     events.recv().await.unwrap(),
                     ("mg://status", json!({"round": round}))
                 );
-                drop(server);
+                if round == 1 {
+                    let disconnect = async {
+                        line.clear();
+                        server.read_line(&mut line).await.unwrap();
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        assert_eq!(request["method"], "settings.get");
+                        drop(server); // Deliberately leave this request unanswered.
+                    };
+                    let (reply, ()) =
+                        tokio::join!(state.rpc("settings.get".into(), Value::Null), disconnect);
+                    assert_eq!(reply.unwrap_err().code, "service_down");
+                } else {
+                    drop(server);
+                }
                 assert_eq!(
                     events.recv().await.unwrap(),
                     ("mg://service", json!({"up": false}))
@@ -816,14 +826,16 @@ mod tests {
     #[tokio::test]
     async fn unix_bridge_rejects_non_root_before_writing() {
         use super::*;
+        use std::os::unix::fs::MetadataExt;
         use tokio::io::AsyncReadExt;
-        use tokio::net::UnixStream;
+        use tokio::net::UnixListener;
 
-        let (client, mut server) = UnixStream::pair().unwrap();
-        if client.peer_cred().unwrap().uid() == 0 {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        if dir.path().metadata().unwrap().uid() == 0 {
             return; // This test requires an unprivileged runner.
         }
-        let mut client = Some(client);
+        let path = dir.path().join("mistgate.sock");
+        let listener = UnixListener::bind(&path).unwrap();
         let (state, requests) = bridge_channel();
         let (emit, mut events) = mpsc::unbounded_channel();
         let bridge = tokio::spawn(run_bridge(
@@ -831,9 +843,8 @@ mod tests {
             state.shared.clone(),
             state.next_id.clone(),
             move || {
-                std::future::ready(verify_unix_peer(
-                    client.take().expect("unexpected reconnect"),
-                ))
+                let path = path.clone();
+                async move { open_verified_socket(&path).await }
             },
             move |event, data| {
                 let _ = emit.send((event, data));
@@ -854,6 +865,7 @@ mod tests {
                     .code,
                 "service_down"
             );
+            let (mut server, _) = listener.accept().await.unwrap();
             assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
             drop(state);
             bridge.await.unwrap();
