@@ -16,12 +16,18 @@ func (r *Real) routeSettings() settings.Settings {
 	return r.settings()
 }
 
-// ponytail: auto region stays undetected; use a physically scoped discovery probe if enabled later.
-func darwinRouteRegion(conf settings.Settings) string {
-	if conf.RouteMode == "smart" && geo.ValidRegion(conf.RouteRegion) {
-		return conf.RouteRegion
+func (r *Real) darwinRouteRegion(conf settings.Settings) string {
+	region := conf.RouteRegion
+	if region == "" {
+		region = "auto"
 	}
-	return ""
+	if region == "auto" {
+		region = r.autoRegionValue()
+	}
+	if region == "auto" || region == "none" || !geo.ValidRegion(region) {
+		return ""
+	}
+	return region
 }
 
 func (r *Real) darwinRoutePolicy(p profile.Profile, supports func(netip.Addr) bool) (func(netip.Addr, string, []string) bool, func() bool, func(string) (bool, netip.AddrPort)) {
@@ -38,8 +44,10 @@ func (r *Real) darwinRoutePolicy(p profile.Profile, supports func(netip.Addr) bo
 		}
 		conf := r.routeSettings()
 		var region *geo.Set
-		if cc := darwinRouteRegion(conf); cc != "" && r.geo != nil {
-			region, _ = r.geo.Region(cc)
+		if conf.RouteMode == "smart" {
+			if cc := r.darwinRouteRegion(conf); cc != "" && r.geo != nil {
+				region, _ = r.geo.Region(cc)
+			}
 		}
 		return directByRulesNames(addr, name, remembered, conf.RouteMode, region, r.geo.ActiveSiteRules())
 	}
@@ -68,9 +76,19 @@ func (r *Real) darwinFlowBlocks() bool {
 	return mode == "smart" || mode == "selected"
 }
 
+func (r *Real) darwinNameIsDirect(name string) bool {
+	conf := r.routeSettings()
+	var rules *geo.SiteRules
+	if r.geo != nil {
+		rules = r.geo.ActiveSiteRules()
+	}
+	route, _ := geo.DecideName(name, conf.RouteMode, r.darwinRouteRegion(conf), rules)
+	return route == geo.NameDirect
+}
+
 func (r *Real) darwinNameRoute(conf settings.Settings, split []profile.DNSSplit, name string, supports func(netip.Addr) bool) (bool, netip.AddrPort) {
 	rules := r.geo.ActiveSiteRules()
-	region := darwinRouteRegion(conf)
+	region := r.darwinRouteRegion(conf)
 	route, _ := geo.DecideName(name, conf.RouteMode, region, rules)
 	if route == geo.NameDirect {
 		resolver := nameResolver(name, region, split, func(collection string) bool { return rules.InPanelSite(collection, name) })
@@ -85,18 +103,20 @@ func (r *Real) EffectiveRoute(conf settings.Settings) string {
 	switch conf.RouteMode {
 	case "selected":
 		return "selected"
-	case "smart":
-		if cc := darwinRouteRegion(conf); cc != "" && r.geo != nil {
-			if _, ok := r.geo.Region(cc); ok {
-				return "smart:" + cc
-			}
-		}
+	case "all":
+		return "all"
+	}
+	region := r.darwinRouteRegion(conf)
+	if !geo.ValidRegion(region) || r.geo == nil {
 		return "smart"
 	}
-	return "all"
+	if _, available := r.geo.Region(region); !available {
+		return "smart"
+	}
+	return "smart:" + region
 }
 func (r *Real) Routes(conf settings.Settings) geo.Routes {
-	return r.geo.Routes(conf.RouteMode, conf.RouteRegion, "")
+	return r.geo.Routes(conf.RouteMode, conf.RouteRegion, r.autoRegionValue())
 }
 func (r *Real) CheckSite(conf settings.Settings, name string) geo.Check {
 	r.mu.Lock()
@@ -108,14 +128,9 @@ func (r *Real) CheckSite(conf settings.Settings, name string) geo.Check {
 		supports = run.bridge.canDirect
 	}
 	r.mu.Unlock()
-	var resolver netip.AddrPort
-	if supports != nil {
-		_, resolver = r.darwinNameRoute(conf, split, name, supports)
+	if supports == nil {
+		supports = func(netip.Addr) bool { return true }
 	}
-	return r.geo.CheckName(conf.RouteMode, darwinRouteRegion(conf), name, resolver.IsValid())
-}
-func (*Real) RefreshAutoRegion(onChange func()) {
-	if onChange != nil {
-		onChange()
-	}
+	_, resolver := r.darwinNameRoute(conf, split, name, supports)
+	return r.geo.CheckName(conf.RouteMode, r.darwinRouteRegion(conf), name, resolver.IsValid())
 }

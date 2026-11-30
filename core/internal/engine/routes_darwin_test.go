@@ -3,9 +3,13 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"golang.org/x/net/dns/dnsmessage"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -142,4 +146,145 @@ func TestDarwinDirectDNSFallsBackToVPN(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("no VPN fallback")
 	}
+}
+
+func TestDarwinRefreshAutoRegionDetectsRegion(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := geo.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var regionBody string
+	for i := 0; i < 100; i++ {
+		regionBody += fmt.Sprintf("198.18.0.%d/32\n", i)
+	}
+	regionBody += "203.0.113.7/32\n"
+	if err := os.WriteFile(filepath.Join(dataDir, "geo", "ru.list"), []byte(regionBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	conf := settings.Settings{RouteMode: "smart", RouteRegion: "auto"}
+	r := NewReal(nil, func() settings.Settings { return conf }, store)
+	r.ops.publicIP = func(context.Context) (netip.Addr, error) {
+		return netip.MustParseAddr("203.0.113.7"), nil
+	}
+	done := make(chan struct{})
+	r.RefreshAutoRegion(func() { close(done) })
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RefreshAutoRegion timed out")
+	}
+	routes := r.Routes(conf)
+	if routes.Effective != "ru" || !routes.Available {
+		t.Fatalf("Routes() = %+v, want Effective=ru Available=true", routes)
+	}
+	if got := r.EffectiveRoute(conf); got != "smart:ru" {
+		t.Fatalf("EffectiveRoute() = %q, want smart:ru", got)
+	}
+	check := r.CheckSite(conf, "example.ru")
+	if check.Route != geo.NameDirect || check.DNS != geo.NameDirect {
+		t.Fatalf("CheckSite(example.ru) = %+v, want route=direct dns=direct", check)
+	}
+}
+
+func TestDarwinRefreshAutoRegionFailureFallback(t *testing.T) {
+	store, err := geo.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := settings.Settings{RouteMode: "smart", RouteRegion: "auto"}
+	r := NewReal(nil, func() settings.Settings { return conf }, store)
+	r.ops.publicIP = func(context.Context) (netip.Addr, error) {
+		return netip.Addr{}, errors.New("offline")
+	}
+	done := make(chan struct{})
+	r.RefreshAutoRegion(func() { close(done) })
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RefreshAutoRegion timed out")
+	}
+	if got := r.EffectiveRoute(conf); got != "smart" {
+		t.Fatalf("EffectiveRoute() = %q, want smart", got)
+	}
+	if got := r.Routes(conf).Effective; got != "none" {
+		t.Fatalf("Routes().Effective = %q, want none", got)
+	}
+}
+
+func TestDarwinDirectSiteAAAASuppressedWithoutIPv6(t *testing.T) {
+	store, err := geo.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.SetRules(geo.Rules{
+		VPN: geo.Selection{Sites: []string{"vpn.example"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	conf := settings.Settings{RouteMode: "selected", RouteRegion: "none"}
+	r := NewReal(nil, func() settings.Settings { return conf }, store)
+	supports := func(a netip.Addr) bool { return a.Is4() }
+	_, _, names := r.darwinRoutePolicy(profile.Profile{}, supports)
+
+	query := dnsQuery(t, 0x4242, "direct.example", dnsmessage.TypeAAAA, dnsmessage.ClassINET)
+	_, end, ok := dnsQuestion(query)
+	if !ok {
+		t.Fatal("dnsQuestion failed")
+	}
+	want := noData(bytes.Clone(query), end)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	app, local := net.Pipe()
+	vpn := darwinDNSRecorder{ctx: ctx, target: make(chan netip.AddrPort, 1)}
+	flow := udpFlow{
+		local:        local,
+		remote:       vpn,
+		target:       netip.MustParseAddrPort("1.1.1.1:53"),
+		ctx:          ctx,
+		cancel:       cancel,
+		names:        names,
+		directFamily: supports,
+		nameIsDirect: r.darwinNameIsDirect,
+		noVPN6:       func() bool { return false },
+		down:         new(atomic.Int64),
+	}
+	done := make(chan bool, 1)
+	go func() {
+		done <- flow.dnsPacket(bytes.Clone(query))
+	}()
+	_ = app.SetReadDeadline(time.Now().Add(time.Second))
+	var reply [512]byte
+	n, err := app.Read(reply[:])
+	app.Close()
+	local.Close()
+	if !<-done || err != nil || !bytes.Equal(reply[:n], want) {
+		t.Fatalf("direct AAAA suppression = %v, got %x, want %x", err, reply[:n], want)
+	}
+	select {
+	case target := <-vpn.target:
+		t.Fatalf("unexpected VPN DNS query to %s", target)
+	default:
+	}
+
+	vpnQuery := dnsQuery(t, 0x4243, "vpn.example", dnsmessage.TypeAAAA, dnsmessage.ClassINET)
+	app2, local2 := net.Pipe()
+	flow2 := udpFlow{
+		local:        local2,
+		remote:       vpn,
+		target:       netip.MustParseAddrPort("1.1.1.1:53"),
+		ctx:          ctx,
+		cancel:       cancel,
+		names:        names,
+		directFamily: supports,
+		nameIsDirect: r.darwinNameIsDirect,
+		noVPN6:       func() bool { return false },
+		down:         new(atomic.Int64),
+	}
+	if handled := flow2.dnsPacket(bytes.Clone(vpnQuery)); handled {
+		t.Fatal("VPN-routed AAAA was unexpectedly suppressed when noVPN6 is false")
+	}
+	app2.Close()
+	local2.Close()
 }

@@ -13,22 +13,28 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mistgate/mistgate-client/core/internal/geo"
 	"github.com/mistgate/mistgate-client/core/internal/profile"
 	"github.com/mistgate/mistgate-client/core/internal/settings"
+	"github.com/mistgate/mistgate-client/core/internal/stun"
 )
 
 type Real struct {
-	geo       *geo.Store
-	load      func() ([]profile.Profile, error)
-	settings  func() settings.Settings
-	AllowDest func(netip.Addr) bool
-	mu        sync.Mutex
-	run       *darwinRun
-	changed   chan struct{}
-	ops       darwinOps
+	geo                  *geo.Store
+	load                 func() ([]profile.Profile, error)
+	settings             func() settings.Settings
+	AllowDest            func(netip.Addr) bool
+	mu                   sync.Mutex
+	run                  *darwinRun
+	autoRegion           atomic.Pointer[string]
+	autoRefreshing       bool
+	autoRefreshAgain     bool
+	autoRefreshCallbacks []func()
+	changed              chan struct{}
+	ops                  darwinOps
 }
 
 type darwinOps struct {
@@ -37,6 +43,7 @@ type darwinOps struct {
 	open        func(int) (tun.Device, error)
 	configure   func(context.Context, string, []netip.Addr, func() error) (func() error, error)
 	checkRoutes func(string) error
+	publicIP    func(context.Context) (netip.Addr, error)
 }
 type darwinRun struct {
 	ctx     context.Context
@@ -77,7 +84,20 @@ func (t ownedDarwinTun) Write(bufs [][]byte, offset int) (int, error) {
 }
 
 func NewReal(load func() ([]profile.Profile, error), configured func() settings.Settings, geoStore *geo.Store, _ ...string) *Real {
-	return &Real{load: load, settings: configured, geo: geoStore, changed: make(chan struct{}, 1), ops: darwinOps{netcfg.PhysicalUplink, connectDarwin, openPacketUTun, netcfg.ConfigureTunnel, netcfg.CheckTunnelRoutes}}
+	return &Real{
+		load:     load,
+		settings: configured,
+		geo:      geoStore,
+		changed:  make(chan struct{}, 1),
+		ops: darwinOps{
+			uplink:      netcfg.PhysicalUplink,
+			connect:     connectDarwin,
+			open:        openPacketUTun,
+			configure:   netcfg.ConfigureTunnel,
+			checkRoutes: netcfg.CheckTunnelRoutes,
+			publicIP:    darwinPublicAddress,
+		},
+	}
 }
 func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (info Info, err error) {
 	configured := settings.Settings{KillSwitch: "off"}
@@ -196,7 +216,7 @@ func (r *Real) Start(ctx context.Context, target Target, report func(Step)) (inf
 	if r.geo != nil {
 		track = r.geo.Failures()
 	}
-	bridge, err := newGvisorBridge(scopedLife, packetTun, mtu, out, directOutbound{}, shouldDirect, hasSites, track, names, nil, doh, bridgePolicy{directFamily: supports, flowBlocks: r.darwinFlowBlocks})
+	bridge, err := newGvisorBridge(scopedLife, packetTun, mtu, out, directOutbound{}, shouldDirect, hasSites, track, names, nil, doh, bridgePolicy{directFamily: supports, flowBlocks: r.darwinFlowBlocks, nameIsDirect: r.darwinNameIsDirect})
 	if err != nil {
 		return Info{}, err
 	}
@@ -555,4 +575,110 @@ func connectDarwin(ctx, lifetime context.Context, p profile.Profile, u netcfg.Up
 		return tt, tt.Close, nil
 	}
 	return nil, nil, failure("no_profile", "unsupported or incomplete profile")
+}
+
+func (r *Real) autoRegionValue() string {
+	if region := r.autoRegion.Load(); region != nil {
+		return *region
+	}
+	return ""
+}
+
+func (r *Real) setAutoRegion(region string) { r.autoRegion.Store(&region) }
+
+func (r *Real) RefreshAutoRegion(onChange func()) {
+	configured := r.routeSettings()
+	r.mu.Lock()
+	if onChange != nil {
+		r.autoRefreshCallbacks = append(r.autoRefreshCallbacks, onChange)
+	}
+	if r.autoRefreshing {
+		r.autoRefreshAgain = true
+		r.mu.Unlock()
+		return
+	}
+	if configured.RouteMode != "smart" || !autoRoute(configured.RouteRegion) || r.autoRegionValue() != "" && r.autoRegionValue() != "none" {
+		callbacks := r.autoRefreshCallbacks
+		r.autoRefreshCallbacks = nil
+		r.mu.Unlock()
+		for _, callback := range callbacks {
+			callback()
+		}
+		return
+	}
+	r.autoRefreshing = true
+	r.mu.Unlock()
+	go r.refreshAutoRegion()
+}
+
+func (r *Real) refreshAutoRegion() {
+	for {
+		configured := r.routeSettings()
+		if configured.RouteMode == "smart" && autoRoute(configured.RouteRegion) {
+			region := "none"
+			if r.ops.publicIP != nil && r.geo != nil {
+				if public, err := r.ops.publicIP(context.Background()); err == nil {
+					if detected := r.geo.Detect(public, []string{"ru", "by", "kz", "cn", "ir", "tr"}); detected != "" {
+						region = detected
+					}
+				}
+			}
+			r.setAutoRegion(region)
+		}
+		r.mu.Lock()
+		if r.autoRefreshAgain {
+			r.autoRefreshAgain = false
+			r.mu.Unlock()
+			continue
+		}
+		r.autoRefreshing = false
+		callbacks := r.autoRefreshCallbacks
+		r.autoRefreshCallbacks = nil
+		r.mu.Unlock()
+		for _, callback := range callbacks {
+			callback()
+		}
+		return
+	}
+}
+
+func autoRoute(region string) bool { return region == "" || region == "auto" }
+
+func darwinPublicAddress(ctx context.Context) (netip.Addr, error) {
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	uplink, err := netcfg.PhysicalUplink(lookupCtx)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	resolver := &net.Resolver{PreferGo: true, Dial: (&net.Dialer{Control: uplink.Control}).DialContext}
+	addresses, err := resolver.LookupNetIP(lookupCtx, "ip4", "stun.l.google.com")
+	if err != nil {
+		return netip.Addr{}, errors.New("cannot resolve STUN server")
+	}
+	var server netip.Addr
+	for _, address := range addresses {
+		address = address.Unmap()
+		if address.Is4() {
+			server = address
+			break
+		}
+	}
+	if !server.IsValid() {
+		return netip.Addr{}, errors.New("STUN server has no IPv4 address")
+	}
+	if _, err := uplink.Interface(server); err != nil {
+		return netip.Addr{}, errors.New("no physical route to STUN server")
+	}
+	listen := net.ListenConfig{Control: uplink.Control}
+	conn, err := listen.ListenPacket(lookupCtx, "udp4", ":0")
+	if err != nil {
+		return netip.Addr{}, errors.New("cannot open physical STUN socket")
+	}
+	defer conn.Close()
+	public, err := stun.Query(lookupCtx, conn, netip.AddrPortFrom(server, 19302), 2*time.Second)
+	if err != nil {
+		return netip.Addr{}, errors.New("STUN did not return an address")
+	}
+	return public, nil
 }

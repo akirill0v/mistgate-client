@@ -47,7 +47,7 @@ const COL: Record<string, string> = {
   td: geosite('tidal'), vm: geosite('vimeo'), wiki: geosite('wikimedia'), hulu: geosite('hulu'), bbc: geosite('bbc'),
   tor: geosite('category-public-tracker'),
   allai: geosite('category-ai-!cn'), oai: geosite('openai'), cl: geosite('anthropic'), gem: geosite('google-gemini'),
-  grok: geosite('xai'), ppx: geosite('perplexity'),
+  grok: geosite('xai'), ppx: geosite('perplexity'), cop: geosite('github-copilot'),
   allgames: geosite('category-games'), steam: geosite('steam'), epic: geosite('epicgames'), ps: geosite('playstation'),
   xb: geosite('xbox'), nin: geosite('nintendo'), bz: geosite('blizzard'), ea: geosite('ea'), ubi: geosite('ubisoft'),
   rbx: geosite('roblox'), quest: geosite('oculus'),

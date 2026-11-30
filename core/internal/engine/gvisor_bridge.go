@@ -67,6 +67,7 @@ type gvisorBridge struct {
 	noVPN6       atomic.Bool
 	directFamily func(netip.Addr) bool
 	flowBlocks   func() bool
+	nameIsDirect func(string) bool
 
 	mu     sync.Mutex
 	closed bool
@@ -77,6 +78,7 @@ type gvisorBridge struct {
 type bridgePolicy struct {
 	directFamily func(netip.Addr) bool
 	flowBlocks   func() bool
+	nameIsDirect func(string) bool
 }
 
 func newGvisorBridge(parent context.Context, tunDevice tun.Device, mtu int, vpn, direct outbound, shouldDirect func(netip.Addr, string, []string) bool, hasSiteRules func() bool, track *geo.Tracker, names func(string) (bool, netip.AddrPort), apps *appRouter, doh *dohResolver, policy ...bridgePolicy) (*gvisorBridge, error) {
@@ -129,7 +131,7 @@ func newGvisorBridge(parent context.Context, tunDevice tun.Device, mtu int, vpn,
 		flows:        make(map[*udpFlow]struct{}),
 	}
 	if len(policy) > 0 {
-		bridge.directFamily, bridge.flowBlocks = policy[0].directFamily, policy[0].flowBlocks
+		bridge.directFamily, bridge.flowBlocks, bridge.nameIsDirect = policy[0].directFamily, policy[0].flowBlocks, policy[0].nameIsDirect
 	}
 	tcpForwarder := tcp.NewForwarder(st, 0, 1024, bridge.forwardTCP)
 	udpForwarder := udp.NewForwarder(st, func(req *udp.ForwarderRequest) bool {
@@ -535,7 +537,7 @@ func (b *gvisorBridge) serveUDP(local net.Conn, remote packetFlow, target netip.
 	}
 	if target.Port() == 53 {
 		flow.names, flow.direct, flow.down, flow.noVPN6, flow.doh = b.names, b.direct, &b.dnsDown, b.noVPN6.Load, b.doh
-		flow.directFamily = b.canDirect
+		flow.directFamily, flow.nameIsDirect = b.canDirect, b.nameIsDirect
 	}
 	flow.lastActivity.Store(time.Now().UnixNano())
 	b.mu.Lock()
@@ -578,6 +580,7 @@ type udpFlow struct {
 	noVPN6       func() bool  // port 53 only: the VPN carries no IPv6
 	doh          *dohResolver // port 53 only; nil: questions for the VPN stay plain
 	directFamily func(netip.Addr) bool
+	nameIsDirect func(string) bool
 
 	sendMu  sync.Mutex // the VPN flow takes one writer at a time (Hysteria2 reuses one send buffer)
 	mu      sync.Mutex // guards the fields below; never held across a send
@@ -616,19 +619,20 @@ func (f *udpFlow) dnsPacket(payload []byte) bool {
 		_, _ = f.local.Write(blockedAnswer(payload, end))
 		return true
 	}
+	isAAAA := payload[end-4] == 0 && payload[end-3] == dnsTypeAAAA
+	// A name that goes direct on a machine without IPv6 beside the tunnel must not get IPv6 addresses: the app would
+	// connect to one, the flow could not leave, and the app would not fall back to IPv4.
+	if isAAAA && !f.canDirect6() && (resolver.IsValid() || f.nameIsDirect != nil && f.nameIsDirect(name)) {
+		_, _ = f.local.Write(noData(payload, end))
+		return true
+	}
 	// A name that goes through a VPN without IPv6 gets no IPv6 addresses (see noVPN6).
-	if !resolver.IsValid() && payload[end-4] == 0 && payload[end-3] == dnsTypeAAAA && f.noVPN6 != nil && f.noVPN6() {
+	if !resolver.IsValid() && isAAAA && f.noVPN6 != nil && f.noVPN6() {
 		_, _ = f.local.Write(noData(payload, end))
 		return true
 	}
 	if !resolver.IsValid() || f.direct == nil || time.Now().UnixNano() < f.down.Load() {
 		return f.askDoH(payload)
-	}
-	// A name that goes direct on a machine without IPv6 beside the tunnel must not get IPv6 addresses: the app would
-	// connect to one, the flow could not leave, and the app would not fall back to IPv4.
-	if payload[end-4] == 0 && payload[end-3] == dnsTypeAAAA && !f.canDirect6() {
-		_, _ = f.local.Write(noData(payload, end))
-		return true
 	}
 	return f.askDirect(payload, end, resolver) || f.askDoH(payload)
 }
@@ -815,7 +819,7 @@ func (f *udpFlow) run() {
 			}
 			f.lastActivity.Store(time.Now().UnixNano())
 			payload := append([]byte(nil), buf[:n]...)
-			if (f.names != nil || f.noVPN6 != nil || f.doh != nil) && f.dnsPacket(payload) {
+			if (f.names != nil || f.noVPN6 != nil || f.doh != nil || f.nameIsDirect != nil) && f.dnsPacket(payload) {
 				continue
 			}
 			if err := f.send(payload); err != nil {
